@@ -22,7 +22,7 @@ pub(super) fn qr_item(mtm: MainThreadMarker, phone_url: &str) -> Retained<NSMenu
         Bool::YES
     });
     let image = NSImage::imageWithSize_flipped_drawingHandler(size, true, &draw);
-    let title = ns_string!("QR-код для телефона");
+    let title = ns_string!("Show QR Code");
     image.setAccessibilityDescription(Some(title));
     let view = NSImageView::imageViewWithImage(&image, mtm);
     view.setFrameSize(size);

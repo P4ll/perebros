@@ -20,7 +20,7 @@ pub fn wifi_address() -> io::Result<Ipv4Addr> {
         }
     }
     Err(io::Error::other(
-        "Подключите Mac к Wi-Fi и запустите «Переброс» снова.",
+        "Connect your Mac to Wi-Fi and reopen Perebros.",
     ))
 }
 

@@ -43,8 +43,8 @@ define_class!(
             let panel = NSOpenPanel::openPanel(mtm);
             panel.setAllowsMultipleSelection(true);
             panel.setCanChooseDirectories(false);
-            panel.setPrompt(Some(ns_string!("Поделиться")));
-            panel.setMessage(Some(ns_string!("Выберите файлы для передачи на телефон")));
+            panel.setPrompt(Some(ns_string!("Share")));
+            panel.setMessage(Some(ns_string!("Choose files to share with your phone.")));
             #[allow(deprecated)] // Bring an unbundled accessory app to the front only on request.
             NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
 
@@ -70,14 +70,14 @@ define_class!(
             let board = NSPasteboard::generalPasteboard();
             board.clearContents();
             if !board.setString_forType(&self.ivars().phone, unsafe { NSPasteboardTypeString }) {
-                eprintln!("Не удалось скопировать ссылку");
+                eprintln!("Could not copy the link.");
             }
         }
 
         #[unsafe(method(openDesktop:))]
         fn open_desktop(&self, _sender: &NSMenuItem) {
             if !NSWorkspace::sharedWorkspace().openURL(&self.ivars().desktop) {
-                eprintln!("Не удалось открыть страницу в браузере");
+                eprintln!("Could not open Perebros in your browser.");
             }
         }
 
@@ -85,7 +85,7 @@ define_class!(
         fn open_inbox(&self, _sender: &NSMenuItem) {
             if !crate::infrastructure::storage::inbox().ok().and_then(NSURL::from_directory_path).is_some_and(|url| NSWorkspace::sharedWorkspace().openURL(&url))
             {
-                eprintln!("Не удалось открыть папку с полученными файлами");
+                eprintln!("Could not open the received files folder.");
             }
         }
 
@@ -109,7 +109,7 @@ pub(super) fn run(
         let status =
             NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
         let button = status.button(mtm).unwrap();
-        let name = ns_string!("Переброс");
+        let name = ns_string!("Perebros");
         button.setToolTip(Some(name));
         if available!(macos = 11.0)
             && let Some(icon) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
@@ -136,20 +136,14 @@ pub(super) fn run(
             menu.addItemWithTitle_action_keyEquivalent(title, Some(action), ns_string!(""))
                 .setTarget(Some(&target));
         };
-        add(ns_string!("Выбрать файлы…"), sel!(chooseFiles:));
+        add(ns_string!("Choose Files…"), sel!(chooseFiles:));
         menu.addItem(&super::qr::qr_item(mtm, phone_url));
-        add(
-            ns_string!("Скопировать ссылку для телефона"),
-            sel!(copyPhoneURL:),
-        );
+        add(ns_string!("Copy Link for Phone"), sel!(copyPhoneURL:));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        add(ns_string!("Открыть в браузере"), sel!(openDesktop:));
-        add(
-            ns_string!("Открыть папку с полученными файлами"),
-            sel!(openInbox:),
-        );
+        add(ns_string!("Open in Browser"), sel!(openDesktop:));
+        add(ns_string!("Open Received Files"), sel!(openInbox:));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        add(ns_string!("Остановить «Переброс»"), sel!(stopSharing:));
+        add(ns_string!("Quit Perebros"), sel!(stopSharing:));
         status.setMenu(Some(&menu));
         if MENU
             .set(Some(MainThreadBound::new(Menu { menu, target }, mtm)))

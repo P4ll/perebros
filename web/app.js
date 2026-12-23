@@ -8,15 +8,15 @@ async function revoke(file) {
   try {
     await request('files/' + file.id, 'DELETE');
   } catch {
-    showError('Не удалось убрать файл: ' + file.name);
+    showError('Could not stop sharing ' + file.name);
   }
 }
 
 const events = subscribe(state => {
-  statusLabel(desktop ? 'Сервер запущен' : 'Mac на связи', 'online');
+  statusLabel(desktop ? 'Sharing is on' : 'Connected to Mac', 'online');
   render(state, revoke);
 }, () => {
-  if (!stopped) statusLabel('Нет связи с Mac', 'offline');
+  if (!stopped) statusLabel('Disconnected from Mac', 'offline');
 });
 
 async function upload(files) {
@@ -29,14 +29,14 @@ async function upload(files) {
   const label = $('progress').querySelector('div');
   await sendBatch(files, {
     progress(done, percent) {
-      label.textContent = files.length === 1 ? files[0].name : `Обработано: ${done} из ${files.length}`;
+      label.textContent = files.length === 1 ? files[0].name : `${done} of ${files.length} files processed`;
       bar.value = percent;
     },
     sent(item) {
       if (!desktop) $('sent').prepend(fileRow(item));
     },
     failed(file) {
-      showError(`Не удалось отправить «${file.name}». Проверьте связь и свободное место на Mac.`);
+      showError(`Could not send “${file.name}”. Check your connection and the free space on your Mac.`);
     },
   });
   $('progress').hidden = true;
@@ -73,34 +73,34 @@ if (desktop) {
   request('pair').then(({ url, qr, native }) => {
     $('qr').src = 'data:image/svg+xml,' + encodeURIComponent(qr);
     if (native) {
-      $('choose').onclick = () => request('choose', 'POST').catch(() => showError('Не удалось открыть выбор файлов.'));
+      $('choose').onclick = () => request('choose', 'POST').catch(() => showError('Could not open the file picker.'));
     }
     $('copy').onclick = async () => {
       try {
         await navigator.clipboard.writeText(url);
-        $('copy').querySelector('span').textContent = 'Ссылка скопирована';
-        setTimeout(() => $('copy').querySelector('span').textContent = 'Скопировать ссылку', 1800);
+        $('copy').querySelector('span').textContent = 'Link copied';
+        setTimeout(() => $('copy').querySelector('span').textContent = 'Copy link', 1800);
       } catch {
-        prompt('Ссылка для телефона', url);
+        prompt('Link for your phone', url);
       }
     };
-  }).catch(() => showError('Не удалось получить QR-код. Перезагрузите страницу.'));
-  $('folder-btn').onclick = () => request('folder', 'POST').catch(() => showError('Не удалось открыть папку «Загрузки / Переброс».'));
+  }).catch(() => showError('Could not load the QR code. Reload the page.'));
+  $('folder-btn').onclick = () => request('folder', 'POST').catch(() => showError('Could not open Downloads/Perebros.'));
   $('stop').onclick = async () => {
-    if (!confirm('Остановить сервер? Ссылка и файлы для скачивания станут недоступны. Полученные файлы останутся в Загрузках.')) return;
+    if (!confirm('Quit Perebros? The link will stop working. Files you received will stay in Downloads/Perebros.')) return;
     try {
       await request('stop', 'POST');
       stopped = true;
       events.close();
-      statusLabel('Сервер остановлен', '');
+      statusLabel('Sharing stopped', '');
       document.querySelector('main').hidden = true;
       $('stop').hidden = true;
     } catch {
-      showError('Нет связи с сервером.');
+      showError('Could not reach Perebros.');
     }
   };
 } else {
-  $('out-title').textContent = 'На компьютер';
-  $('in-title').textContent = 'С компьютера';
-  $('empty').querySelector('span').textContent = 'Здесь появятся файлы с Mac';
+  $('out-title').textContent = 'To Mac';
+  $('in-title').textContent = 'From Mac';
+  $('empty').querySelector('span').textContent = 'Files from your Mac will appear here';
 }

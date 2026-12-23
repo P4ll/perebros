@@ -32,7 +32,7 @@ fn main() -> io::Result<()> {
     #[cfg(not(target_os = "macos"))]
     let choose = None;
     let urls = runtime.block_on(http::start(ip, session.clone(), choose))?;
-    println!("Переброс: {}", urls.desktop);
+    println!("Perebros: {}", urls.desktop);
     io::stdout().flush()?;
     if open {
         system::open_browser(&urls.desktop)?;

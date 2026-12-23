@@ -1,30 +1,30 @@
-# Переброс
+# Perebros
 
-Передавайте файлы между Mac и телефоном по Wi‑Fi. Файлы идут напрямую, без облака. На телефон ничего устанавливать не нужно.
+Send files between your Mac and phone over Wi-Fi. Files go directly between devices. No cloud storage or phone app required.
 
-**[Скачать для Mac с Apple Silicon](https://github.com/P4ll/perebros/releases/latest/download/Perebros-macOS-arm64.zip)** · macOS 11 или новее
+**[Download Perebros for Apple silicon](https://github.com/P4ll/perebros/releases/latest/download/Perebros-macOS-arm64.zip)** · macOS 11 or later
 
-## Как подключить телефон
+## Connect your phone
 
-1. Распакуйте ZIP, перенесите «Переброс» в «Программы» и откройте его.
-2. Подключите Mac и телефон к одной сети Wi‑Fi. Если macOS спросит, разрешите доступ к локальной сети.
-3. Нажмите на значок с двумя стрелками в строке меню Mac и выберите «QR-код для телефона».
-4. Наведите камеру телефона на код и откройте ссылку в браузере.
+1. Unzip the download, move `Perebros.app` to Applications, and open it.
+2. Connect both devices to the same Wi-Fi network. Allow local network access if macOS asks.
+3. Click the two arrows in the Mac menu bar and select **Show QR Code**.
+4. Scan the code with your phone’s camera and open the link in your browser.
 
-Если macOS блокирует первый запуск, откройте «Системные настройки» → «Конфиденциальность и безопасность» и разрешите открытие «Переброса». У приложения нет подписи Apple Developer ID.
+Perebros isn’t signed with an Apple Developer ID. If macOS blocks the first launch, go to **System Settings → Privacy & Security** and click **Open Anyway** for Perebros.
 
-## Как передать файлы
+## Send files
 
-- **С Mac на телефон:** в меню «Переброса» нажмите «Выбрать файлы…». На телефоне нажмите стрелку рядом с нужным файлом.
-- **С телефона на Mac:** нажмите «Выбрать файлы» в браузере телефона. Файлы сохранятся в `Загрузки/Переброс`. Если имя занято, к нему добавится номер.
+- **Mac to phone:** Select **Choose Files…** in the Perebros menu. On your phone, tap the download arrow next to a file.
+- **Phone to Mac:** Tap **Choose files** in your phone’s browser. Files are saved to `~/Downloads/Perebros`. If a name is already taken, Perebros adds a number instead of overwriting the file.
 
-Чтобы убрать отдельный файл из раздачи, выберите «Открыть в браузере» на Mac и нажмите крестик рядом с файлом. Оригинал останется на месте.
+To stop sharing one file, select **Open in Browser** on your Mac and click the × next to the file. The original stays on your Mac.
 
-**Используйте доверенную сеть.** Соединение не зашифровано. Любой, у кого есть ссылка и доступ к этой сети, может скачивать файлы из раздачи и отправлять файлы на Mac. Когда закончите, выберите «Остановить „Переброс“» — ссылка перестанет работать.
+**Use a trusted network.** Transfers use unencrypted HTTP. Anyone on the network with the link can download shared files and send files to your Mac. Select **Quit Perebros** when you’re done to disable the link.
 
-## Сборка из исходников
+## Build from source
 
-На Mac с Rust 1.91 или новее выполните в папке проекта:
+On a Mac with Rust 1.91 or later, run these commands from the project folder:
 
 ```sh
 cargo build --release --locked

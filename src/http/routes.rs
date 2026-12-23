@@ -47,7 +47,7 @@ impl Endpoint {
                             return reject(client, "400 Bad Request").await;
                         }
                         Err(e) => {
-                            eprintln!("Ошибка приёма файла: {e}");
+                            eprintln!("Could not receive file: {e}");
                             return reject(client, "500 Internal Server Error").await;
                         }
                     }

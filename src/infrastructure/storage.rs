@@ -7,8 +7,8 @@ use tokio::task::spawn_blocking;
 
 pub fn inbox() -> io::Result<PathBuf> {
     let path = std::env::home_dir()
-        .expect("Нет домашней папки")
-        .join("Downloads/Переброс");
+        .expect("Home directory not found")
+        .join("Downloads/Perebros");
     fs::create_dir_all(&path)?;
     Ok(path)
 }
@@ -17,7 +17,7 @@ pub fn open(path: PathBuf) -> io::Result<SharedFile> {
     let file = File::open(&path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
-        return Err(io::Error::other("Выберите обычный файл"));
+        return Err(io::Error::other("Choose a regular file."));
     }
     let name = path.file_name().unwrap().to_string_lossy().into_owned();
     Ok(SharedFile::new(

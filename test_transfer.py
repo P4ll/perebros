@@ -22,7 +22,7 @@ class TransferTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.home = Path(directory.name)
-        self.inbox = self.home / 'Downloads' / 'Переброс'
+        self.inbox = self.home / 'Downloads' / 'Perebros'
 
     def start(self, *paths):
         process = subprocess.Popen(
@@ -33,7 +33,7 @@ class TransferTest(unittest.TestCase):
         self.addCleanup(self.stop, process)
         self.assertTrue(select.select([process.stdout], [], [], 5)[0], 'Startup timed out')
         line = process.stdout.readline().strip()
-        self.assertRegex(line, r'^Переброс: http://127\.0\.0\.1:\d+/$')
+        self.assertRegex(line, r'^Perebros: http://127\.0\.0\.1:\d+/$')
         self.mac = urlsplit(line.split(' ', 1)[1])
         pair = self.request(self.mac, 'pair')
         self.assertTrue(pair['qr'])

@@ -15,7 +15,7 @@ pub fn run(runtime: &Runtime, desktop_url: &str, phone_url: &str, session: Arc<S
             let session = sharing.clone();
             handle.spawn_blocking(move || {
                 if let Err(error) = session.share(files) {
-                    eprintln!("Не удалось открыть файл: {error}");
+                    eprintln!("Could not open file: {error}");
                 }
             });
         },

@@ -1,10 +1,10 @@
 <!doctype html>
-<html lang="ru">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f5f6fb">
-  <title>Переброс</title>
+  <title>Perebros</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="style.css">
   <script type="module" src="app.js"></script>
@@ -25,20 +25,20 @@
     <symbol id="save" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></symbol>
   </svg>
   <header>
-    <div class="brand"><span><svg><use href="#swap"/></svg></span>Переброс</div>
-    <div id="status" role="status">Подключение…</div>
-    <button id="stop" class="desktop secondary"><svg><use href="#power"/></svg>Остановить</button>
+    <div class="brand"><span><svg><use href="#swap"/></svg></span>Perebros</div>
+    <div id="status" role="status">Connecting…</div>
+    <button id="stop" class="desktop secondary"><svg><use href="#power"/></svg>Quit Perebros</button>
   </header>
   <main>
     <aside class="desktop card">
-      <h2 id="pair-title">Подключите телефон</h2>
-      <p id="pair-help">Подключитесь к тому же Wi-Fi, что и Mac, и отсканируйте код камерой телефона.</p>
-      <div class="qr"><img id="qr" alt="QR-код для подключения телефона"></div>
-      <button id="copy" class="secondary"><svg><use href="#link"/></svg><span>Скопировать ссылку</span></button>
-      <div class="privacy"><svg><use href="#lock"/></svg>Ссылка действует, пока запущен «Переброс».</div>
+      <h2 id="pair-title">Connect your phone</h2>
+      <p id="pair-help">Join the same Wi-Fi network as your Mac, then scan the code with your phone’s camera.</p>
+      <div class="qr"><img id="qr" alt="QR code to connect your phone"></div>
+      <button id="copy" class="secondary"><svg><use href="#link"/></svg><span>Copy link</span></button>
+      <div class="privacy"><svg><use href="#lock"/></svg>The link works only while Perebros is running.</div>
     </aside>
     <section id="out" class="card">
-      <h2><span class="badge"><svg><use href="#up"/></svg></span><span id="out-title">На телефон</span></h2>
+      <h2><span class="badge"><svg><use href="#up"/></svg></span><span id="out-title">To phone</span></h2>
       <div id="drop">
         <svg class="art" viewBox="0 0 132 96" aria-hidden="true">
           <defs>
@@ -53,9 +53,9 @@
           <path d="M68 73V54m-8 8 8-8 8 8" fill="none" stroke="white" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
           <path d="M9 40l6 2m-1-12 5 5m92-20v12m-6-6h12" stroke="#a398ff" stroke-width="3" stroke-linecap="round"/>
         </svg>
-        <strong id="drop-label">Перетащите файлы сюда</strong>
+        <strong id="drop-label">Drop files here</strong>
         <input type="file" id="picker" multiple hidden>
-        <button id="choose" class="primary"><svg><use href="#plus"/></svg>Выбрать файлы</button>
+        <button id="choose" class="primary"><svg><use href="#plus"/></svg>Choose files</button>
       </div>
       <div id="progress" role="status" hidden><div></div><progress max="100" value="0"></progress></div>
       <div id="errors" role="alert"></div>
@@ -63,11 +63,11 @@
     </section>
     <section id="in" class="card">
       <div class="row">
-        <h2><span class="badge"><svg><use href="#down"/></svg></span><span id="in-title">С телефона</span></h2>
-        <button id="folder-btn" class="desktop"><svg><use href="#folder"/></svg>Открыть папку</button>
+        <h2><span class="badge"><svg><use href="#down"/></svg></span><span id="in-title">From phone</span></h2>
+        <button id="folder-btn" class="desktop"><svg><use href="#folder"/></svg>Open folder</button>
       </div>
       <ul id="received"></ul>
-      <div id="empty"><svg><use href="#inbox"/></svg><span>Здесь появятся файлы с телефона</span></div>
+      <div id="empty"><svg><use href="#inbox"/></svg><span>Files from your phone will appear here</span></div>
     </section>
   </main>
   <template id="entry">

@@ -2,7 +2,7 @@ const headers = { 'X-Transfer': '1' };
 
 export async function request(path, method = 'GET') {
   const response = await fetch(path, { method, headers });
-  if (!response.ok) throw new Error('Запрос не выполнен');
+  if (!response.ok) throw new Error('Request failed');
   if (response.status !== 204) return response.json();
 }
 

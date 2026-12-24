@@ -31,11 +31,28 @@
   </header>
   <main>
     <aside class="desktop card">
-      <h2 id="pair-title">Connect your phone</h2>
-      <p id="pair-help">Join the same Wi-Fi network as your Mac, then scan the code with your phone’s camera.</p>
-      <div class="qr"><img id="qr" alt="QR code to connect your phone"></div>
-      <button id="copy" class="secondary"><svg><use href="#link"/></svg><span>Copy link</span></button>
-      <div class="privacy"><svg><use href="#lock"/></svg>The link works only while Perebros is running.</div>
+      <div id="browser-pair">
+        <h2 id="pair-title">Connect your phone</h2>
+        <p id="pair-help">Waiting for the Mac’s network…</p>
+        <div class="qr" hidden><img id="qr" alt="Browser QR code to connect your phone"></div>
+        <button id="copy" class="secondary" hidden><svg><use href="#link"/></svg>Copy browser link</button>
+        <button id="pair-retry" class="secondary" hidden>Retry browser link</button>
+        <p id="pair-status" class="feedback" role="status"></p>
+        <div class="privacy"><svg><use href="#lock"/></svg>The browser link uses HTTP. Share it only on a trusted network while Perebros is running.</div>
+      </div>
+      <details class="side-panel" id="android-panel">
+        <summary>Android app pairing</summary>
+        <p>In the Perebros Android app, tap <strong>Scan Mac pairing QR</strong>. Scan this code and confirm the Mac on your phone.</p>
+        <div class="qr" hidden><img id="android-qr" alt="Single-use Android app pairing QR code"></div>
+        <p id="android-status" class="feedback" role="status"></p>
+        <button id="android-pair" class="secondary" disabled>Show Android pairing QR</button>
+        <button id="android-forget" class="danger">Forget trusted Android devices</button>
+      </details>
+      <details class="side-panel">
+        <summary>Use a phone hotspot</summary>
+        <p>Turn on your phone’s hotspot (choose 5 GHz if supported). On your Mac, open Wi-Fi settings and manually join the hotspot. Then scan the new browser QR above.</p>
+        <p>This is regular Wi-Fi, not Wi-Fi Direct. If your phone blocks connections to hotspot clients, try a trusted shared Wi-Fi network instead.</p>
+      </details>
     </aside>
     <section id="out" class="card">
       <h2><span class="badge"><svg><use href="#up"/></svg></span><span id="out-title">To phone</span></h2>
@@ -55,11 +72,16 @@
         </svg>
         <strong id="drop-label">Drop files here</strong>
         <input type="file" id="picker" multiple hidden>
-        <button id="choose" class="primary"><svg><use href="#plus"/></svg>Choose files</button>
+        <button id="choose" class="primary" disabled><svg><use href="#plus"/></svg>Choose files</button>
       </div>
-      <div id="progress" role="status" hidden><div></div><progress max="100" value="0"></progress></div>
+      <div id="progress" hidden>
+        <div id="upload-label" role="status" dir="auto"></div>
+        <progress max="100" value="0" aria-label="Files processed"></progress>
+        <small id="upload-rate"></small>
+      </div>
       <div id="errors" role="alert"></div>
       <ul id="sent" aria-live="polite"></ul>
+      <ul id="downloads" aria-label="Active downloads to phone" hidden></ul>
     </section>
     <section id="in" class="card">
       <div class="row">
@@ -69,9 +91,35 @@
       <ul id="received"></ul>
       <div id="empty"><svg><use href="#inbox"/></svg><span>Files from your phone will appear here</span></div>
     </section>
+    <details id="speed-test" class="card" hidden>
+      <summary>Connection speed test</summary>
+      <p>Measures this browser’s Wi-Fi or hotspot connection to your Mac, not Wi-Fi Direct. Pause other transfers for a useful result.</p>
+      <label class="speed-size" for="speed-size">Test data per direction
+        <select id="speed-size" aria-describedby="speed-traffic">
+          <option value="16000000">16 MB (quick)</option>
+          <option value="100000000">100 MB</option>
+          <option value="1000000000">1 GB</option>
+          <option value="5000000000">5 GB</option>
+        </select>
+      </label>
+      <p id="speed-traffic"></p>
+      <div class="speed-actions">
+        <button id="speed-start" class="secondary" disabled>Start speed test</button>
+        <button id="speed-stop" class="secondary" disabled>Stop</button>
+      </div>
+      <progress id="speed-progress" max="1" value="0" aria-label="Speed test progress" hidden></progress>
+      <dl class="speed-results">
+        <div><dt>Mac to phone</dt><dd id="speed-download">—</dd></div>
+        <div><dt>Phone to Mac</dt><dd id="speed-upload">—</dd></div>
+      </dl>
+      <p id="speed-status" class="feedback" role="status"></p>
+    </details>
   </main>
   <template id="entry">
     <li><svg><use href="#file"/></svg><div><b dir="auto"></b><small></small></div></li>
+  </template>
+  <template id="download-progress">
+    <li><svg><use href="#down"/></svg><div><b dir="auto"></b><small></small><progress max="1" value="0"></progress></div></li>
   </template>
 </body>
 </html>

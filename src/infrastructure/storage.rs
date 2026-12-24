@@ -26,6 +26,7 @@ pub fn open(path: PathBuf) -> io::Result<SharedFile> {
             size: metadata.len(),
         },
         file,
+        Some(metadata.modified()?),
     ))
 }
 

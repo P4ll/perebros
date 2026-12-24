@@ -107,6 +107,68 @@ class TransferTest(unittest.TestCase):
         self.request(self.phone, path, status=404)
         self.assertEqual(original.read_bytes(), content)
 
+    def test_download_ranges_after_interruption(self):
+        self.start()
+        data = bytes(range(251)) * 5000
+        item = self.upload(self.mac, 'film.bin', data)
+        path = self.phone.path + 'files/' + item['id']
+        with closing(HTTPConnection(self.phone.netloc, timeout=5)) as conn:
+            conn.request('GET', path, headers={'Range': 'bytes=0-524288'})
+            with conn.getresponse() as response:
+                self.assertEqual(response.status, 206)
+                self.assertEqual(response.getheader('Content-Range'), f'bytes 0-524288/{len(data)}')
+                etag = response.getheader('ETag')
+                first = response.read()
+        rest = self.request(self.phone, path, Range='bytes=524289-', status=206, **{'If-Range': etag})
+        self.assertEqual(self.request(self.phone, path, Range='bytes=10-', **{'If-Range': '"stale"'}), data)
+        self.assertEqual(first + rest, data)
+        self.assertEqual(self.request(self.phone, path, Range='bytes=-3', status=206), data[-3:])
+        for value in (f'bytes={len(data)}-', 'bytes=7-6', 'bytes=-0', 'bytes=0-1,4-5'):
+            self.request(self.phone, path, Range=value, status=416)
+
+    def test_cannot_resume_across_edits_to_the_original(self):
+        original = self.home / 'draft.txt'
+        original.write_bytes(b'first')
+        self.start(original)
+        item, = self.request(self.phone, 'state')['files']
+        path = 'files/' + item['id']
+        self.assertEqual(self.request(self.phone, path, Range='bytes=0-1', status=206), b'fi')
+        modified = original.stat().st_mtime + 5
+        original.write_bytes(b'later')
+        os.utime(original, (modified, modified))
+        self.request(self.phone, path, Range='bytes=2-', status=409)
+
+    def test_speed_probes_are_bounded_and_never_publish_files(self):
+        self.start()
+        size = 65539
+        data = self.request(self.phone, f'speed/{size}')
+        self.assertEqual(len(data), size)
+        self.request(self.phone, 'speed', 'POST', data, status=204, **TRANSFER)
+        self.request(self.phone, 'speed', 'POST', data, status=403)
+        self.request(self.phone, 'speed', 'POST', b'', status=400, **TRANSFER)
+        self.request(self.phone, 'speed', 'POST', b'', status=400,
+                     **{'Content-Length': '8000001', **TRANSFER})
+        for invalid in ('0', '8000001', 'one'):
+            self.request(self.phone, 'speed/' + invalid, status=400)
+        self.request(self.mac, 'speed/1', status=404)
+        self.request(self.phone, '/speed/1', status=404)
+        state = self.request(self.mac, 'state')
+        self.assertEqual(state['files'], [])
+        self.assertEqual(state['received'], [])
+        self.assertFalse(self.inbox.exists())
+
+    def test_native_pairing_and_control_are_not_exposed_over_wifi_http(self):
+        self.start()
+        for path in ('pair', 'android', 'direct', 'restore'):
+            self.request(self.phone, path, 'POST', status=404, **TRANSFER)
+        self.request(self.phone, 'android', 'DELETE', status=404, **TRANSFER)
+        self.request(self.phone, 'uploads/' + 'f' * 32, status=404)
+        self.request(self.phone, 'upload', 'POST', b'x', status=400, **{
+            'X-Filename': 'partial.bin', 'X-Upload-Id': 'a' * 32,
+            'Content-Range': 'bytes 0-0/2', **TRANSFER,
+        })
+        self.assertFalse(self.inbox.exists())
+
     def test_phone_uploads_survive_name_collisions_and_stay_private(self):
         self.start()
         self.upload(self.phone, 'Фото.jpg', b'original')

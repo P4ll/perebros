@@ -1,0 +1,45 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="312dp" android:height="190dp" android:viewportWidth="312" android:viewportHeight="190">
+    <path android:fillColor="#F1EFFF" android:pathData="M35,122C14,66 76,28 122,32C167,36 177,1 234,22C290,43 294,118 254,149C209,183 54,172 35,122"/>
+    <path android:fillColor="#DFDBFB" android:pathData="M14,160a141,10 0,1 0,282 0a141,10 0,1 0,-282 0"/>
+    <path android:strokeColor="#ADA1FF" android:strokeWidth="3" android:strokeLineCap="round"
+        android:pathData="M56,23v14M49,30h14M284,101v10M279,106h10M113,14v6M110,17h6"/>
+    <path android:fillColor="#60D2BC" android:pathData="M32,84l3,7 7,3 -7,3 -3,7 -3,-7 -7,-3 7,-3zM255,26l3,7 7,3 -7,3 -3,7 -3,-7 -7,-3 7,-3z"/>
+    <path android:strokeColor="#9281F7" android:strokeWidth="2.5" android:strokeLineCap="round"
+        android:pathData="M151,42l3,-4M161,31l5,-3M175,24l5,-1M190,23l5,1M204,27l5,3M217,36l4,4M226,48l2,5"/>
+    <!-- Mac -->
+    <path android:fillColor="#393262" android:pathData="M48,149V59Q48,49 58,49H206Q216,49 216,59V149Z"/>
+    <path android:pathData="M55,143V60Q55,56 59,56H205Q209,56 209,60V143Z">
+        <aapt:attr name="android:fillColor"><gradient android:startX="61" android:startY="54" android:endX="152" android:endY="153" android:startColor="#F9F8FF" android:endColor="#C9C2FF"/></aapt:attr>
+    </path>
+    <path android:fillColor="#393262" android:pathData="M117,54h30v4q0,3 -3,3h-24q-3,0 -3,-3z"/>
+    <path android:fillColor="#B5AFDD" android:pathData="M28,148H236Q235,161 221,161H43Q29,161 28,148"/>
+    <path android:fillColor="#E5E2FA" android:pathData="M28,148H236V152H28Z"/>
+    <path android:fillColor="#9992C4" android:pathData="M110,148h44q-1,6 -7,6h-30q-6,0 -7,-6"/>
+    <!-- Shared folder -->
+    <group android:translateX="70" android:translateY="62" android:scaleX="0.88" android:scaleY="0.88">
+        <path android:fillColor="#5341C9" android:pathData="M21,32q0,-7 6,-7h23l9,9h45q6,0 5,6l-4,39q0,6 -7,6H33q-7,0 -7,-6z"/>
+        <group android:rotation="-13" android:pivotX="52" android:pivotY="43">
+            <path android:fillColor="#B3A8FE" android:pathData="M31,69v-47q0,-5 5,-5h33q5,0 5,5v47z"/>
+        </group>
+        <group android:rotation="10" android:pivotX="75" android:pivotY="37">
+            <path android:fillColor="#FFFFFF" android:pathData="M53,64v-50q0,-5 5,-5h32q5,0 5,5v50z"/>
+            <path android:strokeColor="#B0A7F5" android:strokeWidth="3" android:strokeLineCap="round" android:pathData="M62,21h23M62,28h17"/>
+        </group>
+        <path android:pathData="M25,49q-2,-7 6,-7h77q7,0 5,7l-7,30q-1,6 -8,6H35q-7,0 -8,-6z">
+            <aapt:attr name="android:fillColor"><gradient android:startX="35" android:startY="41" android:endX="49" android:endY="85" android:startColor="#9486FF" android:endColor="#6047E7"/></aapt:attr>
+        </path>
+        <path android:strokeColor="#FFFFFF" android:strokeWidth="4" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M68,73V54m-8,8 8,-8 8,8"/>
+    </group>
+    <!-- Phone -->
+    <group android:rotation="8" android:pivotX="235" android:pivotY="114">
+        <path android:fillColor="#373060" android:pathData="M204,68q0,-11 11,-11h40q11,0 11,11v86q0,11 -11,11h-40q-11,0 -11,-11z"/>
+        <path android:fillColor="#FCFBFF" android:pathData="M209,69q0,-7 7,-7h38q7,0 7,7v84q0,7 -7,7h-38q-7,0 -7,-7z"/>
+        <path android:fillColor="#373060" android:pathData="M225,61h20q0,6 -5,6h-10q-5,0 -5,-6"/>
+        <path android:fillColor="#D7F8EF" android:pathData="M213,110a22,22 0,1 0,44 0a22,22 0,1 0,-44 0"/>
+        <path android:fillColor="#13B48C" android:pathData="M219,110a16,16 0,1 0,32 0a16,16 0,1 0,-32 0"/>
+        <path android:strokeColor="#FFFFFF" android:strokeWidth="3.5" android:strokeLineJoin="round" android:strokeLineCap="round" android:pathData="M228,110l5,5 9,-10"/>
+        <path android:strokeColor="#CBC6E9" android:strokeWidth="2.5" android:strokeLineCap="round" android:pathData="M226,154h18"/>
+    </group>
+</vector>

@@ -1,13 +1,35 @@
 use super::Client;
-use crate::domain::UploadName;
+use crate::domain::{UploadName, lower_hex};
+use crate::infrastructure::stream::Transport;
+use crate::uploads::Chunk;
 use percent_encoding::percent_decode_str;
 use std::io;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 
 const MAX_HEAD: usize = 16 * 1024;
-const BAD_REQUEST: &str = "400 Bad Request";
+const MAX_CHUNK: u64 = 8_000_000;
+pub(super) const BAD_REQUEST: &str = "400 Bad Request";
 
-pub(super) async fn read_head(client: &mut Client, head: &mut Vec<u8>) -> io::Result<bool> {
+pub(super) enum Upload<'a> {
+    File {
+        name: UploadName,
+        size: u64,
+    },
+    Part {
+        owner: &'a str,
+        id: &'a str,
+        chunk: Chunk,
+    },
+}
+
+pub(super) fn probe_size(value: &str) -> Option<u64> {
+    number(value).filter(|n| (1..=MAX_CHUNK).contains(n))
+}
+
+pub(super) async fn read_head(
+    client: &mut Client<impl Transport>,
+    head: &mut Vec<u8>,
+) -> io::Result<bool> {
     head.clear();
     let mut input = client.take(MAX_HEAD as u64);
     while input.read_until(b'\n', head).await? != 0 {
@@ -52,7 +74,7 @@ impl<'a> Request<'a> {
         if req.method != "GET" && req.header("X-Transfer") != Some("1") {
             return Err("403 Forbidden");
         }
-        let upload = req.method == "POST" && req.path == "upload";
+        let upload = req.method == "POST" && matches!(req.path, "upload" | "speed");
         if req.header("Transfer-Encoding").is_some()
             || (!upload && !matches!(req.header("Content-Length"), None | Some("0")))
         {
@@ -64,7 +86,7 @@ impl<'a> Request<'a> {
         Ok(req)
     }
 
-    fn header(&self, name: &str) -> Option<&str> {
+    pub fn header(&self, name: &str) -> Option<&str> {
         let mut values = self
             .headers
             .iter()
@@ -76,21 +98,73 @@ impl<'a> Request<'a> {
         Some(std::str::from_utf8(first.value).unwrap_or(""))
     }
 
-    pub fn upload(&self) -> Option<(UploadName, u64)> {
+    pub fn upload<'b>(&'b self, owner: Option<&'b str>) -> Option<Upload<'b>> {
         let decoded = percent_decode_str(self.header("X-Filename")?)
             .decode_utf8()
             .ok()?;
         let name = UploadName::parse(decoded)?;
-        let size = self
-            .header("Content-Length")
-            .filter(|s| s.bytes().all(|c| c.is_ascii_digit()))?
-            .parse()
-            .ok()?;
-        Some((name, size))
+        let size = number(self.header("Content-Length")?)?;
+        let id = self.header("X-Upload-Id");
+        if id.is_none() && self.header("Content-Range").is_none() {
+            return Some(Upload::File { name, size });
+        }
+
+        let id = id.filter(|id| lower_hex(id, 32))?;
+        if size > MAX_CHUNK {
+            return None;
+        }
+        let (offset, total) = self.chunk(size)?;
+        Some(Upload::Part {
+            owner: owner?,
+            id,
+            chunk: Chunk {
+                name,
+                offset,
+                length: size,
+                total,
+            },
+        })
+    }
+
+    pub fn range(&self, size: u64) -> Option<std::ops::Range<u64>> {
+        let (start, end) = self
+            .header("Range")?
+            .strip_prefix("bytes=")?
+            .split_once('-')?;
+        let (start, end) = if start.is_empty() {
+            (size.saturating_sub(number(end)?), size)
+        } else {
+            let limit = if end.is_empty() {
+                size
+            } else {
+                number(end)?.saturating_add(1).min(size)
+            };
+            (number(start)?, limit)
+        };
+        (start < end).then_some(start..end)
+    }
+
+    fn chunk(&self, length: u64) -> Option<(u64, u64)> {
+        let range = self.header("Content-Range")?.strip_prefix("bytes ")?;
+        if range == "*/0" && length == 0 {
+            return Some((0, 0));
+        }
+        let (span, size) = range.split_once('/')?;
+        let (from, last) = span.split_once('-')?;
+        let (from, end, size) = (number(from)?, number(last)?.checked_add(1)?, number(size)?);
+        (from < end && end <= size && end - from == length).then_some((from, size))
     }
 
     pub fn expects_continue(&self) -> bool {
         self.header("Expect")
             .is_some_and(|s| s.eq_ignore_ascii_case("100-continue"))
+    }
+}
+
+fn number(s: &str) -> Option<u64> {
+    if s.bytes().all(|c| c.is_ascii_digit()) {
+        s.parse().ok()
+    } else {
+        None
     }
 }

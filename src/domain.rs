@@ -1,5 +1,6 @@
 use serde::Serialize;
 use std::fs::File;
+use std::time::SystemTime;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Peer {
@@ -20,16 +21,26 @@ pub struct SharedFile {
     pub info: FileInfo,
     #[serde(skip)]
     pub file: File,
+    #[serde(skip)]
+    pub modified: Option<SystemTime>,
 }
 
 impl SharedFile {
-    pub fn new(info: FileInfo, file: File) -> Self {
+    pub fn new(info: FileInfo, file: File, modified: Option<SystemTime>) -> Self {
         Self {
             id: secret(),
             info,
             file,
+            modified,
         }
     }
+}
+
+pub fn lower_hex(value: &str, size: usize) -> bool {
+    value.len() == size
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 pub fn secret() -> String {
@@ -38,6 +49,7 @@ pub fn secret() -> String {
     format!("{:032x}", u128::from_ne_bytes(bytes))
 }
 
+#[derive(PartialEq, Eq)]
 pub struct UploadName(String);
 
 impl UploadName {

@@ -1,0 +1,151 @@
+plugins { id 'base' }
+
+repositories {
+    mavenCentral()
+    google()
+}
+
+configurations {
+    compiler
+    appRuntime
+    testRuntime { extendsFrom appRuntime }
+    aapt
+    dexer
+    signer
+}
+
+def isMac = System.getProperty('os.name') == 'Mac OS X'
+
+dependencies {
+    compiler 'org.jetbrains.kotlin:kotlin-compiler-embeddable:2.1.20'
+    appRuntime 'org.jetbrains.kotlin:kotlin-stdlib:2.1.20'
+    appRuntime 'com.google.zxing:core:3.5.3'
+    testRuntime 'junit:junit:4.13.2'
+    testRuntime 'org.json:json:20250107'
+    aapt "com.android.tools.build:aapt2:8.9.2-12782657:${isMac ? 'osx' : 'linux'}@jar"
+    dexer 'com.android.tools:r8:8.9.35'
+    signer 'com.android.tools.build:apksig:8.9.2'
+}
+
+// AOSP's Apache-licensed API stubs; no Android SDK manager or license prompt.
+def platform = file(providers.gradleProperty('androidJar').getOrElse("${layout.buildDirectory.get().asFile}/platform/android.jar"))
+def platformHash = 'ee568219aa3754977207a8fd849fdbf3a299658dd26dd0907d39ca830587f8aa'
+tasks.register('platform') {
+    outputs.file(platform)
+    doLast {
+        if (providers.gradleProperty('androidJar').isPresent()) {
+            if (!platform.isFile()) throw new GradleException('androidJar does not point to a file')
+            return
+        }
+        platform.parentFile.mkdirs()
+        def encoded = new URI('https://android.googlesource.com/platform/prebuilts/sdk/+/3af7c93524be6f51e092b87b17f009f13ee98b43/35/public/android.jar?format=TEXT').toURL()
+        def bytes = encoded.withInputStream { Base64.decoder.decode(it.bytes) }
+        if (java.security.MessageDigest.getInstance('SHA-256').digest(bytes).encodeHex().toString() != platformHash) {
+            throw new GradleException('AOSP platform checksum mismatch')
+        }
+        platform.bytes = bytes
+    }
+}
+
+def resourceIds = layout.buildDirectory.file('generated/app/perebros/R.java')
+def mainSources = fileTree('src/main/kotlin') { include '**/*.kt' } + files(resourceIds)
+def testSources = fileTree('src/test/kotlin') { include '**/*.kt' }
+def mainClasses = layout.buildDirectory.file('classes/main.jar')
+def testClasses = layout.buildDirectory.file('classes/test.jar')
+
+def compile = { String name, sources, output, libs ->
+    tasks.register(name, JavaExec) {
+        classpath = configurations.compiler
+        mainClass = 'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler'
+        inputs.files(sources, libs)
+        outputs.file(output)
+        doFirst {
+            output.get().asFile.parentFile.mkdirs()
+            args '-no-stdlib', '-no-reflect', '-jvm-target', '1.8', '-classpath', files(libs).asPath,
+                '-d', output.get().asFile.absolutePath
+            args sources.files.sort().collect { it.absolutePath }
+        }
+    }
+}
+
+def compileMain = compile('compileKotlin', mainSources, mainClasses, [platform, configurations.appRuntime])
+compileMain.configure { dependsOn 'linkManifest' }
+def compileTest = compile('compileTests', testSources, testClasses, [mainClasses, configurations.testRuntime])
+compileTest.configure { dependsOn compileMain }
+tasks.register('test', JavaExec) {
+    dependsOn compileTest
+    classpath = files(mainClasses, testClasses, configurations.testRuntime)
+    mainClass = 'org.junit.runner.JUnitCore'
+    args 'app.perebros.ProtocolTest'
+}
+tasks.named('check') { dependsOn tasks.named('test') }
+
+def aapt2 = layout.buildDirectory.file('tools/aapt2')
+tasks.register('extractAapt2', Copy) {
+    from { zipTree(configurations.aapt.singleFile) }
+    into aapt2.get().asFile.parentFile
+    include 'aapt2'
+    filePermissions { unix('755') }
+}
+
+def resourcesZip = layout.buildDirectory.file('apk/resources.zip')
+tasks.register('compileResources', Exec) {
+    dependsOn tasks.named('extractAapt2')
+    inputs.dir('src/main/res')
+    inputs.file(aapt2)
+    outputs.file(resourcesZip)
+    doFirst {
+        resourcesZip.get().asFile.parentFile.mkdirs()
+        commandLine aapt2.get().asFile, 'compile', '--dir', file('src/main/res'), '-o', resourcesZip.get().asFile
+    }
+}
+
+def baseApk = layout.buildDirectory.file('apk/base.apk')
+tasks.register('linkManifest', Exec) {
+    dependsOn tasks.named('platform'), tasks.named('compileResources')
+    inputs.files('src/main/AndroidManifest.xml', aapt2, platform, resourcesZip)
+    outputs.files(baseApk, resourceIds)
+    doFirst {
+        commandLine aapt2.get().asFile, 'link', '-I', platform, '--manifest', file('src/main/AndroidManifest.xml'),
+            '--java', layout.buildDirectory.dir('generated').get().asFile, '-o', baseApk.get().asFile, resourcesZip.get().asFile
+    }
+}
+
+def dex = layout.buildDirectory.file('apk/dex.zip')
+tasks.register('dexDebug', JavaExec) {
+    dependsOn compileMain
+    classpath = configurations.dexer
+    mainClass = 'com.android.tools.r8.D8'
+    inputs.files(mainClasses, platform, configurations.appRuntime)
+    outputs.file(dex)
+    doFirst {
+        dex.get().asFile.parentFile.mkdirs()
+        args '--lib', platform, '--min-api', '29', '--debug', '--output', dex.get().asFile, mainClasses.get().asFile
+        args configurations.appRuntime.files.sort()
+    }
+}
+
+def debugKey = layout.buildDirectory.file('apk/debug.p12')
+tasks.register('debugKey', Exec) {
+    outputs.file(debugKey)
+    onlyIf { !debugKey.get().asFile.exists() }
+    doFirst {
+        debugKey.get().asFile.parentFile.mkdirs()
+        commandLine new File(System.getProperty('java.home'), 'bin/keytool'), '-genkeypair', '-keyalg', 'RSA',
+            '-keystore', debugKey.get().asFile, '-storepass', 'android', '-alias', 'perebrosdebug',
+            '-dname', 'CN=Perebros Debug', '-validity', '3650'
+    }
+}
+
+def apk = layout.buildDirectory.file('outputs/apk/debug/perebros-debug.apk')
+tasks.register('assembleDebug', Exec) {
+    dependsOn tasks.named('linkManifest'), tasks.named('dexDebug'), tasks.named('debugKey')
+    inputs.files(baseApk, dex, debugKey, configurations.signer, 'SignApk.java')
+    outputs.file(apk)
+    doFirst {
+        apk.get().asFile.parentFile.mkdirs()
+        commandLine new File(System.getProperty('java.home'), 'bin/java'), '-cp', configurations.signer.asPath,
+            file('SignApk.java'), debugKey.get().asFile, baseApk.get().asFile, dex.get().asFile, apk.get().asFile
+    }
+}
+tasks.named('assemble') { dependsOn tasks.named('assembleDebug') }

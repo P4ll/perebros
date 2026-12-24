@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>Perebros</string>
+	<key>CFBundleExecutable</key>
+	<string>perebros</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.github.p4ll.perebros</string>
+	<key>CFBundleName</key>
+	<string>Perebros</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.1</string>
+	<key>CFBundleVersion</key>
+	<string>3</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>11.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_perebros._tcp</string>
+	</array>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>Perebros saves files from your phone to Downloads/Perebros.</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Perebros uses Wi-Fi to transfer files and let paired Android devices find this Mac.</string>
+	<key>NSLocationUsageDescription</key>
+	<string>Wi-Fi Direct needs the current Wi-Fi network name to reconnect your Mac after a transfer.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Wi-Fi Direct needs the current Wi-Fi network name to reconnect your Mac after a transfer.</string>
+</dict>
+</plist>

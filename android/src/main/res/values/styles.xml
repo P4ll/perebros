@@ -1,0 +1,11 @@
+<resources>
+    <style name="Perebros" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:colorAccent">#614CE3</item>
+        <item name="android:windowBackground">#F5F6FB</item>
+        <item name="android:statusBarColor">#F5F6FB</item>
+        <item name="android:navigationBarColor">#F5F6FB</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:forceDarkAllowed">false</item>
+    </style>
+</resources>

@@ -23,13 +23,16 @@ fn main() -> io::Result<()> {
         .worker_threads(2)
         .enable_all()
         .build()?;
-    let session = Arc::new(Session::default());
-    session.share(paths)?;
+    let session = Arc::new(Session::open());
+    session.share_to(paths, None)?;
     #[cfg(target_os = "macos")]
-    let choose = (!local).then_some(desktop::menu::choose as fn());
+    let native = (!local).then_some(application::DesktopActions {
+        choose: desktop::menu::choose,
+        read_clipboard: desktop::menu::read_clipboard,
+    });
     #[cfg(not(target_os = "macos"))]
-    let choose = None;
-    let server = runtime.block_on(http::start(device, session.clone(), choose))?;
+    let native = None;
+    let server = runtime.block_on(http::start(device, session.clone(), native))?;
     println!("Perebros: {}", server.desktop);
     io::stdout().flush()?;
     if open {
@@ -49,7 +52,12 @@ fn main() -> io::Result<()> {
     });
     #[cfg(target_os = "macos")]
     if !local {
-        desktop::run(&runtime, &server.desktop, session);
+        desktop::run(
+            &runtime,
+            &server.desktop,
+            session,
+            server.clipboard_access(),
+        );
     }
     runtime.block_on(stopped)?;
     runtime.block_on(server.shutdown())

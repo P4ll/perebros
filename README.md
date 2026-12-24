@@ -1,6 +1,6 @@
 # Perebros
 
-Send files between your Mac and phone over Wi-Fi. Files go directly between devices. No cloud storage or phone app required.
+Send files, folders, text and links between your Mac and phone over Wi-Fi. Nothing goes through the cloud. The phone browser is enough.
 
 **[Download Perebros for Apple silicon](https://github.com/P4ll/perebros/releases/latest/download/Perebros-macOS-arm64.zip)** · macOS 11 or later
 
@@ -15,14 +15,35 @@ Perebros isn’t signed with an Apple Developer ID. If macOS blocks the first la
 
 ## Send files
 
-- **Mac to phone:** Select **Choose Files…** in the Perebros menu. On your phone, tap the download arrow next to a file.
+- **Mac to phone:** Drop files or folders on the menu bar icon and choose **Anyone with the Link (Public)**. Or select **Share Files or Folders by Link…**. On your phone, tap the download arrow next to a file. Folders download as ZIP files.
 - **Phone to Mac:** Tap **Choose files** in your phone’s browser. Files are saved to `~/Downloads/Perebros`. If a name is already taken, Perebros adds a number instead of overwriting the file.
 
 To stop sharing one file, select **Open in Browser** on your Mac and click the × next to the file. The original stays on your Mac.
 
 **Use the browser link only on a trusted network.** It uses unencrypted HTTP. Anyone on the network with that link can download shared files and send files to your Mac. Quit Perebros to stop sharing.
 
-The network switching, speed test and Android features below require a [build from source](#build-from-source).
+You can also select files in Finder and use **Services → Send with Perebros**. Leave enough disk space for a temporary ZIP if you’re sending a folder.
+
+## Text, previews and history
+
+- Copy text or a link on your Mac, then choose **Send Clipboard Text or Link To**. Perebros doesn’t watch the clipboard or open links for you.
+- Use **Preview** to see a photo or play a video before downloading it.
+- Transfer history shows completed file transfers. It doesn’t save clipboard text.
+- Click a Mac notification to open the received files folder. Notifications don’t show filenames.
+
+## Share with a specific phone
+
+The download includes the Mac app only. For private transfers, [build the Android app](#build-from-source) and [pair it with your Mac](#pair-the-optional-android-app).
+
+Choose **Send Files or Folders To** and pick the phone. You can also choose a recipient in the Mac browser window before sending files or text. Only that phone and the Mac can see what you send. Public items are visible to **everyone with the browser link** and all paired phones.
+
+### Copy from Mac with one tap
+
+1. Pair the Android app with the Mac. In the Mac menu bar, choose **Perebros → Allow Reading Mac Clipboard** and check your phone. Only enable this for a phone you trust: it can request clipboard text, including codes or passwords, until you uncheck it or forget the pairing.
+2. On Android, long-press the home screen, open **Widgets → Perebros**, add **Copy from Mac** (1×1) and choose the paired Mac.
+3. Copy text or a link on the Mac and tap the widget. Perebros must be running on the Mac and reachable over Wi-Fi. The widget copies the current text without opening the Android app or adding it to transfer history.
+
+The widget does not poll the clipboard. Empty, concealed and oversized clips (over 64 KiB) leave the phone clipboard unchanged.
 
 ## Transfer without a router
 
@@ -40,13 +61,21 @@ Choose **Pair Android App…** in the Mac menu, then **Scan Mac pairing QR** in 
 
 The separate browser QR opens an HTTP link, not a pairing request. If the app detects that code, you can open it in the browser on a trusted network or keep scanning for the Android code.
 
-Use **Share → Perebros** on Android to send files. To receive them, tap the refresh icon next to **Shared by this Mac**, then tap a file. Files appear in `Downloads/Perebros`. The app uses HTTPS, finds the paired Mac over Bonjour and can resume interrupted transfers while the Mac app is running. Keep space available on the phone for a temporary copy.
+Use **Share → Perebros** on Android to send files, text or links. To send a directory, tap **Choose folder to send as ZIP**. Received files appear in `Downloads/Perebros`. The app uses HTTPS, finds the paired Mac over Bonjour and can resume interrupted transfers while the Mac app is running. Keep space available on the phone for a temporary copy.
+
+Files addressed to your phone appear separately from **Shared by this Mac**. Accept them individually or enable **auto-receive** for that Mac. This never automatically downloads public files. To be notified while the app is not open, allow notifications and start **background listening**. Stop it from the app or its notification. Android may limit background operation.
 
 Tap the three dots next to **Paired Mac** to pair another Mac, switch Macs, set the LAN address or forget a Mac. Tap **Connection** to choose how to transfer files:
 
 - **LAN** keeps the current networks. This is the default.
 - **Wi-Fi Direct** starts on the same network. The phone creates a temporary group, preferring 5 GHz. Approve the switch on the Mac to join it as a Wi-Fi client. This can interrupt internet access. macOS may require Location Services to identify the current Wi-Fi. If the previous network does not reconnect automatically, select it in the Mac Wi-Fi menu.
 - **Automatic** also requires permission to switch networks for the comparison. It measures download speed on both links and offers Direct if it is at least 20% faster. Decline to use the original network.
+
+## More with this Mac
+
+- **Folder sync** — choose a local Android folder and tap **Sync now**. The app shows the matching `~/Perebros/Sync/<device-id>` folder on the Mac. Changes copy both ways. Conflicts keep both versions. Deleting a file on just one side does not delete it on the other: the next sync can copy it back. Disable sync before removing files on both sides. Periodic Wi-Fi sync is optional and scheduled by Android.
+- **Photo backup & document scanner** — grant access only to the photos and videos you want backed up. Android also asks for access to original media so it can preserve embedded location metadata. Originals go to `~/Downloads/Perebros/Photos/<device-id>/YYYY-MM` on the Mac. Scans can be reviewed and sent as PDF files.
+- **Share a phone folder with Finder** — choose a folder, allow notifications and start sharing. In Finder, press **⌘K** and enter the address shown on the phone. Connect as Guest. The address works only on the paired Mac; keep it private. Sharing is read-only by default. Write access allows new files and folders, not overwrites or deletions. Eject the drive and tap **Stop sharing** when finished.
 
 ## Build from source
 

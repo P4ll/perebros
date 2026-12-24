@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
+import android.os.Build
 import android.text.SpannableString
 import android.text.Spanned
 import android.text.format.Formatter
@@ -13,9 +14,11 @@ import android.text.style.ForegroundColorSpan
 import android.text.style.RelativeSizeSpan
 import android.view.Gravity
 import android.view.View
+import android.view.WindowInsets
 import android.widget.Button
 import android.widget.ImageButton
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 
 private val ink = 0xff202039.toInt()
@@ -24,6 +27,36 @@ private val accent = 0xff614ce3.toInt()
 private val lavender = 0xffefedff.toInt()
 
 internal fun Context.dp(value: Int) = (resources.displayMetrics.density * value).toInt()
+
+@Suppress("DEPRECATION")
+internal fun View.padForSystemBars() {
+    val left = paddingLeft
+    val top = paddingTop
+    val right = paddingRight
+    val bottom = paddingBottom
+    setOnApplyWindowInsetsListener { view, insets ->
+        if (Build.VERSION.SDK_INT >= 30) {
+            val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+            view.setPadding(left + bars.left, top + bars.top, right + bars.right, bottom + bars.bottom)
+        } else {
+            view.setPadding(left + insets.systemWindowInsetLeft, top + insets.systemWindowInsetTop,
+                right + insets.systemWindowInsetRight, bottom + insets.systemWindowInsetBottom)
+        }
+        insets
+    }
+}
+
+internal fun Context.settingsColumn() = LinearLayout(this).apply {
+    orientation = LinearLayout.VERTICAL
+    val gap = context.dp(16)
+    setPadding(gap, gap, gap, gap)
+}
+
+internal fun LinearLayout.scrollingScreen() = ScrollView(context).apply {
+    isFillViewport = true
+    addView(this@scrollingScreen)
+    padForSystemBars()
+}
 
 private fun Context.rounded(color: Int, radius: Int) = GradientDrawable().apply {
     setColor(color)
@@ -63,6 +96,11 @@ internal fun LinearLayout.caption(value: CharSequence, size: Float = 15f, headin
     return label
 }
 
+internal fun TextView.startIcon(icon: Int, gap: Int) {
+    setCompoundDrawablesRelativeWithIntrinsicBounds(icon, 0, 0, 0)
+    compoundDrawablePadding = context.dp(gap)
+}
+
 internal fun LinearLayout.button(label: CharSequence, primary: Boolean = false, icon: Int = 0, click: () -> Unit): Button {
     val button = Button(context).apply {
         text = label
@@ -76,10 +114,7 @@ internal fun LinearLayout.button(label: CharSequence, primary: Boolean = false, 
         background = RippleDrawable(ColorStateList.valueOf(0x264d39c8), context.rounded(if (primary) accent else lavender, 15), null)
         minHeight = context.dp(54)
         setPadding(context.dp(16), context.dp(12), context.dp(16), context.dp(12))
-        if (icon != 0) {
-            setCompoundDrawablesRelativeWithIntrinsicBounds(icon, 0, 0, 0)
-            compoundDrawablePadding = context.dp(8)
-        }
+        if (icon != 0) startIcon(icon, 8)
         setOnClickListener { click() }
     }
     addView(button, LinearLayout.LayoutParams(-1, -2).apply { topMargin = context.dp(10) })

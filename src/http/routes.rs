@@ -1,8 +1,9 @@
 use super::request::{BAD_REQUEST, Request, Upload, probe_size, read_head};
 use super::response::{self, JSON, empty, reject, reply};
 use super::{Client, Endpoint, Identity, Services};
+use crate::application::{ClipboardAccess, Device, Session};
 use crate::domain::Peer::{Desktop, Phone};
-use crate::domain::lower_hex;
+use crate::domain::{Audience, lower_hex};
 use crate::infrastructure::stream::{Transport, timed};
 use crate::infrastructure::system;
 use serde::Serialize;
@@ -17,6 +18,7 @@ const CONFLICT: &str = "409 Conflict";
 // Streaming handlers write their own headers and body directly to the socket.
 enum Response {
     Json(Vec<u8>),
+    Clipboard(String),
     Empty,
     Sent,
     Close,
@@ -26,6 +28,23 @@ use Response::*;
 
 fn json_response(value: &impl Serialize) -> io::Result<Response> {
     Ok(Json(serde_json::to_vec(value)?))
+}
+
+impl Response {
+    async fn write(self, client: &mut Client<impl Transport>) -> io::Result<bool> {
+        match self {
+            Json(data) => reply(client, JSON, &data).await?,
+            Clipboard(text) => reply(client, "text/plain; charset=utf-8", text.as_bytes()).await?,
+            Empty => empty(client).await?,
+            Sent => (),
+            Close => return Ok(false),
+            Reject(status) => {
+                reject(client, status).await?;
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 impl Endpoint {
@@ -47,60 +66,80 @@ impl Endpoint {
                 Ok(req) => req,
                 Err(status) => return reject(client, status).await,
             };
-            let _activity;
             let response = match identity {
                 None => self.route(client, &req, None).await?,
                 Some(id) if req.method == "POST" && req.path == "pair" => pair(id, &req)?,
                 Some(id) => {
-                    let Some(token) = req
-                        .header("Authorization")
-                        .and_then(|h| h.strip_prefix("Bearer "))
-                        .filter(|token| id.trusted(token))
-                    else {
-                        return reject(client, "401 Unauthorized").await;
-                    };
-                    connected.get_or_insert_with(|| self.services.session.connect());
-                    _activity = self.services.direct.activity(token);
-                    self.route(client, &req, Some(token)).await?
+                    self.paired_request(client, &req, id, &mut connected)
+                        .await?
                 }
             };
-            match response {
-                Json(data) => reply(client, JSON, &data).await?,
-                Empty => empty(client).await?,
-                Sent => (),
-                Close => return Ok(()),
-                Reject(status) => return reject(client, status).await,
-            }
+            let keep_alive = response.write(client).await?;
             if identity.is_some() {
                 timed(client.get_mut().flush()).await?;
             }
-            if req.close {
+            if req.close || !keep_alive {
                 break;
             }
         }
         Ok(())
     }
 
+    async fn paired_request<'a>(
+        &'a self,
+        client: &mut Client<impl Transport>,
+        req: &Request<'_>,
+        identity: &Identity,
+        connected: &mut Option<crate::application::Phone<'a>>,
+    ) -> io::Result<Response> {
+        let (token, device) = match authenticate(identity, req) {
+            Ok(pair) => pair,
+            Err(status) => return Ok(Reject(status)),
+        };
+        connected.get_or_insert_with(|| self.services.session.connect());
+        let _activity = self.services.direct.activity(token);
+        match req.path {
+            "clipboard" if req.method == "POST" => {
+                return Ok(self.services.clipboard(identity, &device).await);
+            }
+            path if path.starts_with("sync/") => super::sync::handle(client, req, device).await?,
+            path if path.starts_with("photos/") => {
+                super::photos::handle(client, req, device).await?
+            }
+            path if path.starts_with("drive/") => super::drive::handle(client, req).await?,
+            _ => return self.route(client, req, Some((token, &device))).await,
+        }
+        Ok(Close)
+    }
+
     async fn route(
         &self,
         client: &mut Client<impl Transport>,
         req: &Request<'_>,
-        token: Option<&str>,
+        paired: Option<(&str, &str)>,
     ) -> io::Result<Response> {
         let session = &self.services.session;
+        let audience = match (self.peer, paired) {
+            (Desktop, _) => Audience::Desktop,
+            (Phone, Some((_, id))) => Audience::Device(id),
+            (Phone, None) => Audience::Browser,
+        };
+        let token = paired.map(|(token, _)| token);
         match (req.method, req.path) {
-            ("GET", "state") => return Ok(Json(response::snapshot(session, self.peer))),
+            ("GET", "state") => return Ok(Json(response::snapshot(session, audience))),
             ("GET", "events") => {
-                response::events(client, session, self.peer).await?;
+                response::events(client, session, audience).await?;
                 return Ok(Close);
             }
             ("GET", path) => {
-                if let Some(id) = path.strip_prefix("files/") {
-                    let Some(item) = session.find(id) else {
+                if let Some((kind @ ("files" | "preview"), id)) = path.split_once('/') {
+                    let Some(item) = session.find(id, audience) else {
                         return Ok(Reject(NOT_FOUND));
                     };
-                    response::download(client, session, item, req).await?;
-                    return Ok(Sent);
+                    let open =
+                        response::download(client, session, item, req, audience, kind == "preview")
+                            .await?;
+                    return Ok(if open { Sent } else { Close });
                 }
                 if token.is_none()
                     && let Some((kind, data)) = response::asset(path)
@@ -110,6 +149,7 @@ impl Endpoint {
                 }
             }
             ("POST", "upload") => return self.upload(client, req, token).await,
+            ("POST", "text") => return receive_text(client, req, session, audience).await,
             _ => (),
         }
         match self.peer {
@@ -160,14 +200,18 @@ impl Endpoint {
         let Some(upload) = req.upload(token) else {
             return Ok(Reject(BAD_REQUEST));
         };
+        let session = &self.services.session;
+        let target = match target(req, session, self.peer == Desktop) {
+            Ok(target) => target,
+            Err(status) => return Ok(Reject(status)),
+        };
         if req.expects_continue() {
             response::send_continue(client).await?;
         }
-        let session = &self.services.session;
         match upload {
             Upload::File { name, size } => upload_response(
                 session
-                    .upload(client, self.peer, name, size)
+                    .upload(client, self.peer, name, size, target)
                     .await
                     .map(Some),
             ),
@@ -184,11 +228,22 @@ fn upload_response<T: Serialize>(result: io::Result<Option<T>>) -> io::Result<Re
         Ok(Some(value)) => json_response(&value),
         Ok(None) => Ok(Reject(CONFLICT)),
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(Reject(BAD_REQUEST)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Reject(NOT_FOUND)),
         Err(e) => {
             eprintln!("Could not receive file: {e}");
             Ok(Reject(SERVER_ERROR))
         }
     }
+}
+
+#[derive(Serialize)]
+struct Devices<'a> {
+    devices: &'a [Device],
+}
+
+#[derive(Serialize)]
+struct History<T> {
+    history: T,
 }
 
 impl Services {
@@ -201,25 +256,30 @@ impl Services {
             ("GET", "pair") => {
                 let url = self.session.state().phone_url().map(str::to_owned);
                 json_response(&json!({
-                    "url": url, "qr": url.as_deref().map(crate::qr::svg), "native": self.choose.is_some()
+                    "url": url, "qr": url.as_deref().map(crate::qr::svg), "native": self.native.is_some()
                 }))
             }
+            ("GET", "devices") => json_response(&Devices {
+                devices: self.session.state().devices(),
+            }),
+            ("GET", "history") => match self.session.history().await {
+                Ok(history) => json_response(&History { history }),
+                Err(_) => Ok(Reject(SERVER_ERROR)),
+            },
             ("POST", "android") => self.invite_android(),
             ("DELETE", "android") => self.forget_android().await,
-            ("DELETE", path) => {
-                let Some(id) = path.strip_prefix("files/") else {
-                    return Ok(Reject(NOT_FOUND));
-                };
-                self.session.revoke(id);
-                Ok(Empty)
-            }
-            ("POST", "choose") => {
-                let Some(choose) = self.choose else {
-                    return Ok(Reject(NOT_FOUND));
-                };
-                choose();
-                Ok(Empty)
-            }
+            ("DELETE", path) => match path.split_once('/') {
+                Some(("files", id)) if lower_hex(id, 32) => {
+                    self.session.revoke(id);
+                    Ok(Empty)
+                }
+                Some(("text", id)) if lower_hex(id, 32) => {
+                    self.session.delete_text(id);
+                    Ok(Empty)
+                }
+                _ => Ok(Reject(NOT_FOUND)),
+            },
+            ("POST", "choose") => self.choose_files(req),
             ("POST", "folder") => Ok(if system::open_inbox().await? {
                 Empty
             } else {
@@ -231,6 +291,33 @@ impl Services {
                 Ok(Close)
             }
             _ => Ok(Reject(NOT_FOUND)),
+        }
+    }
+
+    fn choose_files(&self, req: &Request<'_>) -> io::Result<Response> {
+        let Some(native) = &self.native else {
+            return Ok(Reject(NOT_FOUND));
+        };
+        let target = match target(req, &self.session, true) {
+            Ok(target) => target,
+            Err(status) => return Ok(Reject(status)),
+        };
+        (native.choose)(target);
+        Ok(Empty)
+    }
+
+    async fn clipboard(&self, access: &dyn ClipboardAccess, device: &str) -> Response {
+        if !access.clipboard_allowed(device) {
+            return Reject("403 Forbidden");
+        }
+        let Some(native) = &self.native else {
+            return Reject("422 Unprocessable Content");
+        };
+        // Permission may change while the request waits on the main thread.
+        match (native.read_clipboard)().await {
+            Ok(Some(text)) if access.clipboard_allowed(device) => Clipboard(text),
+            Ok(Some(_)) => Reject("403 Forbidden"),
+            _ => Reject("422 Unprocessable Content"),
         }
     }
 
@@ -264,15 +351,93 @@ impl Services {
     }
 }
 
+fn authenticate<'a>(
+    identity: &Identity,
+    req: &'a Request<'_>,
+) -> Result<(&'a str, String), &'static str> {
+    const UNAUTHORIZED: &str = "401 Unauthorized";
+    let token = req
+        .header("Authorization")
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .ok_or(UNAUTHORIZED)?;
+    let name = match (req.method, req.path) {
+        ("GET", "state") => req.device_name()?,
+        _ => None,
+    };
+    let device = identity
+        .authenticate(token, name)
+        .map_err(|_| SERVER_ERROR)?
+        .ok_or(UNAUTHORIZED)?;
+    Ok((token, device))
+}
+
 fn pair(identity: &Identity, req: &Request<'_>) -> io::Result<Response> {
     let Some(code) = req.header("X-Pair-Code") else {
         return Ok(Reject(BAD_REQUEST));
     };
-    match identity.pair(code) {
+    let name = match req.device_name() {
+        Ok(name) => name,
+        Err(status) => return Ok(Reject(status)),
+    };
+    match identity.pair(code, name) {
         Ok(Some(token)) => json_response(&json!({"token": token})),
         Ok(None) => Ok(Reject("403 Forbidden")),
         Err(_) => Ok(Reject(SERVER_ERROR)),
     }
+}
+
+fn target(
+    req: &Request<'_>,
+    session: &Session,
+    desktop: bool,
+) -> Result<Option<String>, &'static str> {
+    let value = req.header("X-Target");
+    if value.is_some() && !desktop {
+        return Err("403 Forbidden");
+    }
+    session.validate_target(value).map_err(transfer_error)?;
+    Ok(value.map(str::to_owned))
+}
+
+fn transfer_error(err: io::Error) -> &'static str {
+    match err.kind() {
+        io::ErrorKind::InvalidInput => BAD_REQUEST,
+        io::ErrorKind::NotFound => NOT_FOUND,
+        _ => SERVER_ERROR,
+    }
+}
+
+async fn receive_text(
+    client: &mut Client<impl Transport>,
+    req: &Request<'_>,
+    session: &Session,
+    audience: Audience<'_>,
+) -> io::Result<Response> {
+    let Some(length) = req.text_length() else {
+        return Ok(Reject(BAD_REQUEST));
+    };
+    let target = match target(req, session, audience == Audience::Desktop) {
+        Ok(target) => target,
+        Err(status) => return Ok(Reject(status)),
+    };
+    if req.expects_continue() {
+        response::send_continue(client).await?;
+    }
+    let mut body = vec![0; length];
+    if let Err(err) = timed(client.read_exact(&mut body)).await {
+        return if err.kind() == io::ErrorKind::UnexpectedEof {
+            Ok(Reject(BAD_REQUEST))
+        } else {
+            Err(err)
+        };
+    }
+    let Ok(text) = String::from_utf8(body) else {
+        return Ok(Reject(BAD_REQUEST));
+    };
+    Ok(match session.add_message(text, target, audience) {
+        Ok(()) => Empty,
+        Err(err) => Reject(transfer_error(err)),
+    })
 }
 
 async fn receive_probe(

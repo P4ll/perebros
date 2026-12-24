@@ -1,7 +1,11 @@
 const headers = { 'X-Transfer': '1' };
 
-async function fetchTransfer(path, options) {
-  const response = await fetch(path, { ...options, headers, cache: 'no-store' });
+async function fetchTransfer(path, options, target) {
+  const response = await fetch(path, {
+    ...options,
+    headers: target ? { ...headers, 'X-Target': target } : headers,
+    cache: 'no-store',
+  });
   if (!response.ok) throw new Error('Request failed');
   return response;
 }
@@ -9,6 +13,10 @@ async function fetchTransfer(path, options) {
 export async function request(path, method = 'GET', signal) {
   const response = await fetchTransfer(path, { method, signal });
   if (response.status !== 204) return response.json();
+}
+
+export async function post(path, target, body) {
+  await fetchTransfer(path, { method: 'POST', body }, target);
 }
 
 const SPEED_CHUNK = 8_000_000;
@@ -51,12 +59,13 @@ export function subscribe(onState, onError) {
   return events;
 }
 
-function sendFile(file, onProgress) {
+function sendFile(file, onProgress, target) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', 'upload');
     xhr.setRequestHeader('X-Transfer', '1');
     xhr.setRequestHeader('X-Filename', encodeURIComponent(file.name));
+    if (target) xhr.setRequestHeader('X-Target', target);
     xhr.responseType = 'json';
     xhr.upload.onprogress = event => onProgress(event.loaded);
     xhr.onload = () => xhr.status === 200 ? resolve(xhr.response) : reject();
@@ -65,7 +74,7 @@ function sendFile(file, onProgress) {
   });
 }
 
-export async function sendBatch(files, { progress, sent, failed }) {
+export async function sendBatch(files, { progress, sent, failed }, target) {
   if (!files.length) return;
   const total = files.reduce((sum, file) => sum + file.size, 0);
   const started = performance.now();
@@ -91,7 +100,7 @@ export async function sendBatch(files, { progress, sent, failed }) {
           processed += bytes - previous;
           previous = bytes;
           update();
-        });
+        }, target);
         sent(item);
       } catch {
         skipped += file.size - previous;

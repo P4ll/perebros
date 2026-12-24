@@ -1,5 +1,7 @@
 import { request } from './api.js';
-import { $, chooseFile, displayQr, showError } from './view.js';
+import { $, displayQr } from './view.js';
+
+export let nativePicker = false;
 
 let revision = null;
 let online = false;
@@ -10,10 +12,6 @@ let inviteRequest;
 let inviteTimer;
 let inviteExpires = 0;
 let androidBusy = false;
-
-function chooseNativeFile() {
-  return request('choose', 'POST').catch(() => showError('Could not open the file picker.'));
-}
 
 async function refreshPair() {
   pairRequest?.abort();
@@ -31,7 +29,8 @@ async function refreshPair() {
   try {
     const { url, qr, native } = await request('pair', 'GET', controller.signal);
     if (controller.signal.aborted) return;
-    $('choose').onclick = native ? chooseNativeFile : chooseFile;
+    nativePicker = native === true;
+    $('folder-hint').hidden = !nativePicker;
     if (!online) return;
     if (!url || !qr) throw new Error('No browser link');
     pairUrl = url;

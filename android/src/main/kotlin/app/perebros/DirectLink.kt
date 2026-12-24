@@ -126,7 +126,7 @@ class DirectLink(context: Context) : Closeable {
                     val endpoint = listener.receiveCandidate(packet, owner, prefix, lan.port) ?: continue
                     candidate = endpoint
                     try {
-                        mac.files(endpoint, peer.token)
+                        mac.files(endpoint, peer.token, Build.MODEL)
                         return DirectSession(endpoint)
                     } catch (_: IOException) { /* An unauthenticated hint can never select the Mac. */ }
                 }

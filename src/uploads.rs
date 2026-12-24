@@ -1,5 +1,5 @@
 use crate::application::Session;
-use crate::domain::{FileInfo, Peer, UploadName};
+use crate::domain::{Peer, UploadName};
 use crate::infrastructure::{storage, stream};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -144,8 +144,7 @@ impl Uploads {
         tokio::spawn(async move {
             let part = entry.part.take().unwrap();
             entry.status = Status::default();
-            let name = storage::publish(part.temp, part.name).await?;
-            session.received(Arc::new(FileInfo { name, size: offset }));
+            session.finish_receive(part.temp, part.name, offset).await?;
             entry.status = Status {
                 offset,
                 complete: true,

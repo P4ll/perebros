@@ -49,7 +49,8 @@ tasks.register('platform') {
 
 def resourceIds = layout.buildDirectory.file('generated/app/perebros/R.java')
 def mainSources = fileTree('src/main/kotlin') { include '**/*.kt' } + files(resourceIds)
-def testSources = fileTree('src/test/kotlin') { include '**/*.kt' }
+def testRoot = file('src/test/kotlin')
+def testSources = fileTree(testRoot) { include '**/*.kt' }
 def mainClasses = layout.buildDirectory.file('classes/main.jar')
 def testClasses = layout.buildDirectory.file('classes/test.jar')
 
@@ -71,12 +72,17 @@ def compile = { String name, sources, output, libs ->
 def compileMain = compile('compileKotlin', mainSources, mainClasses, [platform, configurations.appRuntime])
 compileMain.configure { dependsOn 'linkManifest' }
 def compileTest = compile('compileTests', testSources, testClasses, [mainClasses, configurations.testRuntime])
-compileTest.configure { dependsOn compileMain }
+compileTest.configure {
+    dependsOn compileMain
+    doFirst { args "-Xfriend-paths=${mainClasses.get().asFile.absolutePath}" }
+}
 tasks.register('test', JavaExec) {
     dependsOn compileTest
     classpath = files(mainClasses, testClasses, configurations.testRuntime)
     mainClass = 'org.junit.runner.JUnitCore'
-    args 'app.perebros.ProtocolTest'
+    args testSources.matching { include '**/*Test.kt' }.files.sort().collect {
+        testRoot.toPath().relativize(it.toPath()).toString().replace(File.separator, '.').replaceFirst(/\.kt$/, '')
+    }
 }
 tasks.named('check') { dependsOn tasks.named('test') }
 

@@ -2,7 +2,8 @@ package app.perebros
 
 import android.Manifest
 import android.app.Activity
-import android.content.ClipData
+import android.app.NotificationManager
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -15,43 +16,58 @@ import java.util.concurrent.Executors
 class MainActivity : Activity() {
     private val io = Executors.newSingleThreadExecutor()
     private lateinit var pairings: Pairings
+    private lateinit var macs: MacActions
+    private lateinit var history: TransferHistory
+    private lateinit var incomingSettings: IncomingSettings
     private lateinit var screen: MainScreen
     private lateinit var dialogs: MainDialogs
     private var selected: Peer? = null
     private lateinit var pending: ArrayList<Uri>
-    private var files = emptyList<RemoteFile>()
+    private var pendingText: String? = null
+    private var folderPin: String? = null
+    private var remote = MacState(emptyList(), emptyList())
     private var mode = LAN
     private var feedback = ""
     private var loading = false
     private var requestedPermission: (() -> Unit)? = null
     private var permissionDenied: (() -> Unit)? = null
     private var wasRunning = false
+    private var wasListening = false
     private val changes: (TransferService.Status) -> Unit = { state ->
-        if (wasRunning != state.running) render() else screen.showStatus(state, feedback, loading)
+        if (state.running && !wasRunning) feedback = ""
+        if (wasRunning != state.running || wasListening != state.listening) render()
+        else screen.showStatus(state, feedback, loading)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         pairings = Pairings(this)
+        macs = MacActions(this, pairings)
+        history = TransferHistory(this)
+        incomingSettings = IncomingSettings(this)
         val selectionPin = savedInstanceState?.getString("peer")
         mode = savedInstanceState?.getString("mode") ?: LAN
         pending = savedInstanceState?.getParcelableArrayList<Uri>("shares") ?: arrayListOf()
+        pendingText = savedInstanceState?.getString("shared-text")
+        folderPin = savedInstanceState?.getString("folder-pin")
         screen = MainScreen(this, TransferService.Companion::pause, TransferService.Companion::choose)
         dialogs = MainDialogs(this)
         setContentView(screen.root)
         val peers = pairings.all()
         select(peers.firstOrNull { it.pin == selectionPin } ?: peers.firstOrNull())
         render()
-        if (savedInstanceState == null) consume(intent) else refresh()
+        if (savedInstanceState == null) consume(intent)
     }
 
     override fun onStart() {
         super.onStart()
         Lan.hold(applicationContext, this)
         TransferService.observe(changes)
+        InboxWatcher.foreground(this, ::showSnapshot)
     }
 
     override fun onStop() {
+        InboxWatcher.foreground(this, null)
         TransferService.unobserve(changes)
         Lan.release(this)
         super.onStop()
@@ -66,6 +82,8 @@ class MainActivity : Activity() {
         state.putString("peer", selected?.pin)
         state.putString("mode", mode)
         state.putParcelableArrayList("shares", pending)
+        state.putString("shared-text", pendingText)
+        state.putString("folder-pin", folderPin)
         super.onSaveInstanceState(state)
     }
 
@@ -77,38 +95,42 @@ class MainActivity : Activity() {
     private fun consume(incoming: Intent?) {
         when (incoming?.action) {
             Intent.ACTION_VIEW -> offerPair(incoming.dataString.orEmpty())
-            Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE -> receiveShares(sharedUris(incoming))
-            else -> refresh()
+            OPEN_INBOX -> {
+                val pin = incoming.data?.schemeSpecificPart
+                pairings.find(pin)?.let(::switchMac)
+                screen.root.smoothScrollTo(0, 0)
+            }
+            Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE -> receiveShare(incoming)
         }
         // The single-use code is not retained in the activity Intent or saved state.
         intent = Intent(this, MainActivity::class.java)
     }
 
-    private fun sharedUris(incoming: Intent): List<Uri> = try {
-        val extra = if (incoming.action == Intent.ACTION_SEND) {
-            listOfNotNull(incoming.getParcelableExtra<Uri>(Intent.EXTRA_STREAM))
-        } else incoming.uriList(Intent.EXTRA_STREAM).orEmpty()
-        val clips = incoming.clipData?.let { clip ->
-            (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri }
-        }.orEmpty()
-        (extra + clips).filter { it.scheme == "content" }.distinct()
-    } catch (_: RuntimeException) {
-        emptyList()
-    }
-
-    private fun receiveShares(uris: List<Uri>) {
-        if (uris.isEmpty()) {
-            feedback = "No files were shared. Share files from an Android file or photo app."
-        } else {
-            pending.addAll(uris.filterNot { it in pending })
+    private fun receiveShare(incoming: Intent) {
+        val uris = incoming.sharedUris()
+        if (uris.isNotEmpty()) {
+            if (incoming.action == Intent.ACTION_SEND && incoming.type == "application/pdf") {
+                val pin = runCatching { incoming.getStringExtra("scannerPin") }.getOrNull()
+                pairings.find(pin)?.let(::select)
+            }
+            uris.filterNotTo(pending) { it in pending }
             feedback = if (selected == null) "Pair a Mac first, then send the shared files." else "Ready to send shared files."
+        } else {
+            try {
+                pendingText = incoming.sharedText()
+                feedback = if (selected == null) "Pair a Mac first to send this text." else "Review shared text before sending."
+            } catch (error: ProtocolError) {
+                feedback = error.detail
+            }
         }
         render()
+        InboxWatcher.refreshSoon()
     }
 
     private fun render() {
         val state = TransferService.status
         wasRunning = state.running
+        wasListening = state.listening
         screen.reset(state.running)
         if (!state.running) renderActions()
         screen.showStatus(state, feedback, loading)
@@ -116,27 +138,59 @@ class MainActivity : Activity() {
 
     private fun renderActions() {
         val peer = selected
-        val count = if (peer == null) 0 else runCatching {
-            Jobs(this).read().count { it.pin == peer.pin }
-        }.getOrDefault(0)
         if (peer == null) {
             screen.pairing(::scan, ::paste)
+            renderPending(null)
         } else {
+            val count = runCatching { Jobs(this).read().count { it.pin == peer.pin } }.getOrDefault(0)
+            val (incoming, shared) = remote.files.partition { it.target != null }
             screen.device(peer, mode, manage = { manageMac(it, peer, count) }, chooseMode = ::chooseMode)
+            screen.incomingFiles(incoming, { history.saved(peer.pin, it.id) },
+                preview = { preview(peer, it) }, accept = { begin(peer, file = it) })
+            renderPending(peer)
+            renderTransfers(peer, count, shared)
         }
+        screen.history { dialogs.history(history.entries()) }
+        if (peer != null) {
+            screen.tools(
+                sync = { openModule(peer, SyncActivity::class.java) },
+                photos = { openModule(peer, PhotoActivity::class.java) },
+                drive = { openModule(peer, DriveActivity::class.java) })
+        }
+    }
+
+    private fun renderPending(peer: Peer?) {
         if (pending.isNotEmpty()) {
             screen.sharedSelection(pending.size, peer,
                 send = { begin(it, shares = ArrayList(pending)) },
                 clear = { pending.clear(); render() })
         }
-        if (peer == null) return
+        pendingText?.let {
+            screen.sharedText(peer, review = { compose(it) }, clear = { pendingText = null; render() })
+        }
+    }
+
+    private fun renderTransfers(peer: Peer, count: Int, shared: List<RemoteFile>) {
         if (count > 0) {
             screen.resumeTransfers(count,
                 resume = { begin(peer) },
                 discard = { dialogs.confirmDiscard { begin(peer, discard = true) } })
         }
-        screen.sharedFiles(files, ::refresh) { begin(peer, file = it) }
-        if (pending.isEmpty()) screen.sendInstructions()
+        screen.clipboard(remote.messages, compose = { compose("") }, read = ::readMessage)
+        screen.sharedFiles(shared, ::refresh, { preview(peer, it) }) { begin(peer, file = it) }
+        screen.sendInstructions { chooseFolder(peer) }
+        screen.inboxSettings(incomingSettings.autoReceive(peer.pin), TransferService.status.listening,
+            toggleAuto = { toggleAutoReceive(peer.pin) },
+            toggleListening = ::toggleListening, notifications = ::enableInboxNotifications)
+    }
+
+    private fun toggleAutoReceive(pin: String) {
+        val enabled = !incomingSettings.autoReceive(pin)
+        incomingSettings.autoReceive(pin, enabled)
+        feedback = if (enabled) "This Mac’s addressed files will be saved automatically while listening."
+            else "Automatic receiving is off for this Mac."
+        render()
+        InboxWatcher.refreshSoon()
     }
 
     private fun show(text: String) {
@@ -146,14 +200,14 @@ class MainActivity : Activity() {
 
     private fun select(peer: Peer?) {
         selected = peer
-        files = emptyList()
+        remote = MacState(emptyList(), emptyList())
         feedback = ""
     }
 
     private fun switchMac(peer: Peer?) {
         select(peer)
         render()
-        refresh()
+        InboxWatcher.refreshSoon()
     }
 
     private fun manageMac(anchor: View, peer: Peer, countPending: Int) {
@@ -175,7 +229,12 @@ class MainActivity : Activity() {
             return
         }
         dialogs.confirmForget {
-            pairings.forget(peer.pin)
+            try {
+                macs.forget(peer)
+            } catch (error: Exception) {
+                show(errorMessage(error))
+                return@confirmForget
+            }
             switchMac(pairings.all().firstOrNull())
         }
     }
@@ -199,14 +258,9 @@ class MainActivity : Activity() {
     }
 
     private fun verifyAddress(peer: Peer, host: String) {
-        val candidate = Peer(Endpoint(host, peer.address.port), peer.pin, peer.token)
-        launch("Checking the Mac’s identity…", work = {
-            val result = PinnedMac(peer.pin).files(candidate.address, peer.token)
-            pairings.put(candidate)
-            result
-        }) { result ->
+        launch("Checking the Mac’s identity…", work = { macs.verifyAddress(peer, host) }) { (candidate, result) ->
             select(candidate)
-            files = result
+            remote = result
             show("Verified pinned Mac at $host.")
         }
     }
@@ -224,6 +278,13 @@ class MainActivity : Activity() {
     override fun onActivityResult(request: Int, result: Int, data: Intent?) {
         super.onActivityResult(request, result, data)
         if (request == 2 && result == RESULT_OK) offerPair(data?.getStringExtra("link").orEmpty())
+        if (request == 3) {
+            val pin = folderPin
+            folderPin = null
+            val peer = pairings.find(pin) ?: return
+            val tree = data?.data?.takeIf { it.scheme == "content" } ?: return
+            if (result == RESULT_OK) dialogs.confirmFolder(peer) { begin(peer, folder = tree) }
+        }
     }
 
     private fun offerPair(link: String) {
@@ -241,30 +302,110 @@ class MainActivity : Activity() {
 
     private fun pair(enrollment: Enrollment) {
         val address = enrollment.address
-        launch("Pairing with ${address.host}…", work = {
-            val token = try {
-                PinnedMac(enrollment.pin).pair(address, enrollment.code)
-            } catch (error: HttpError) {
-                if (error.status != 403) throw error
-                throw ProtocolError("This pairing code expired or was already used. Show a new Android QR on the Mac and scan again.")
-            }
-            Peer(address, enrollment.pin, token).also(pairings::put)
-        }) { peer ->
+        launch("Pairing with ${address.host}…", work = { macs.pair(enrollment) }) { peer ->
             select(peer)
             show("Paired with ${address.host}.")
+            InboxWatcher.refreshSoon()
         }
     }
 
     private fun refresh() {
         val peer = selected ?: return
-        launch("Looking for the paired Mac…", work = {
-            val client = PinnedMac(peer.pin)
-            val (address, result) = Lan.contact(peer) { it to client.files(it, peer.token) }
-            pairings.remember(peer, address) to result
-        }) { (updated, result) ->
-            selected = updated
-            files = result
-            show(if (result.isEmpty()) "The Mac is not sharing files yet." else "Connected to the paired Mac.")
+        launch("Looking for the paired Mac…", work = { pairings.refreshState(peer) }) { (updated, result) ->
+            if (selected?.pin == updated.pin) {
+                selected = updated
+                remote = result
+                show("Connected to the paired Mac.")
+            }
+        }
+    }
+
+    private fun showSnapshot(peer: Peer, state: MacState) {
+        val current = selected ?: return
+        if (current.pin != peer.pin || current.token != peer.token || loading || TransferService.status.running) return
+        if (remote == state && peer.address == current.address) return
+        selected = peer
+        remote = state
+        render()
+    }
+
+    private fun compose(initial: String) {
+        val peer = selected ?: return
+        dialogs.composeText(peer, initial, paste = {
+            getSystemService(ClipboardManager::class.java).primaryClip?.takeIf { it.itemCount > 0 }
+                ?.getItemAt(0)?.text
+        }) { text ->
+            pendingText = text
+            launch("Sending text to the Mac…", work = { macs.sendText(peer, text) }) { logged ->
+                if (pendingText == text) pendingText = null
+                show(if (logged) "Text sent to the Mac." else "Text sent. Its history could not be saved.")
+            }
+        }
+    }
+
+    private fun readMessage(message: RemoteMessage) {
+        dialogs.readMessage(message, copy = {
+            copyPrivateText("Perebros text", message.text)
+            show("Copied text to the clipboard.")
+        }, open = { link ->
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link).normalizeScheme()).addCategory(Intent.CATEGORY_BROWSABLE))
+            } catch (_: android.content.ActivityNotFoundException) {
+                show("No browser is available for this link.")
+            }
+        })
+    }
+
+    private fun toggleListening() {
+        val service = Intent(this, TransferService::class.java)
+        if (TransferService.status.listening) {
+            startService(service.setAction(STOP_LISTENING))
+        } else {
+            enableInboxNotifications { startListening(service) }
+        }
+    }
+
+    private fun startListening(service: Intent) {
+        try {
+            val manager = getSystemService(NotificationManager::class.java)
+            if (!manager.areNotificationsEnabled() ||
+                manager.getNotificationChannel(TRANSFER_CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE) {
+                show("Enable File transfers notifications in Android Settings to start background listening.")
+            } else startForegroundService(service.setAction(LISTEN))
+        } catch (error: Exception) {
+            show(errorMessage(error))
+        }
+    }
+
+    private fun enableInboxNotifications() = enableInboxNotifications {
+        show("Incoming notifications are enabled unless blocked in Android Settings.")
+        InboxWatcher.refreshSoon()
+    }
+
+    private fun enableInboxNotifications(allowed: () -> Unit) {
+        if (Build.VERSION.SDK_INT >= 33) {
+            permitted(Manifest.permission.POST_NOTIFICATIONS, denied = {
+                show("Allow notifications in Android Settings for incoming alerts and background listening.")
+            }, allowed = allowed)
+        } else allowed()
+    }
+
+    private fun openModule(peer: Peer, activity: Class<out Activity>) {
+        startActivity(Intent(this, activity).putExtra("pin", peer.pin))
+    }
+
+    private fun preview(peer: Peer, file: RemoteFile) {
+        startActivity(Intent(this, PreviewActivity::class.java).putExtra("pin", peer.pin).putDownload(file))
+    }
+
+    private fun chooseFolder(peer: Peer) {
+        try {
+            folderPin = peer.pin
+            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), 3)
+        } catch (_: android.content.ActivityNotFoundException) {
+            folderPin = null
+            show("Android Files is unavailable.")
         }
     }
 
@@ -292,10 +433,17 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun begin(peer: Peer, shares: ArrayList<Uri>? = null, file: RemoteFile? = null, discard: Boolean = false) {
+    private fun begin(peer: Peer, shares: ArrayList<Uri>? = null, file: RemoteFile? = null,
+                      folder: Uri? = null, discard: Boolean = false) {
         if (loading || TransferService.status.running) return
         chooseConnection(discard) { connection ->
-            requestNotifications { startTransfer(peer, connection, shares, file, discard) }
+            requestNotifications {
+                val transfer = transferIntent(peer.pin, connection).putExtra("discard", discard)
+                if (shares != null) transfer.putShares(shares)
+                if (file != null) transfer.putDownload(file)
+                if (folder != null) transfer.putFolder(folder)
+                startTransfer(transfer, shares)
+            }
         }
     }
 
@@ -324,22 +472,13 @@ class MainActivity : Activity() {
         start()
     }
 
-    private fun startTransfer(peer: Peer, connection: String, shares: ArrayList<Uri>?, file: RemoteFile?, discard: Boolean) {
-        val transfer = Intent(this, TransferService::class.java)
-            .putExtra("pin", peer.pin)
-            .putExtra("mode", connection)
-            .putExtra("discard", discard)
-        if (shares != null) {
-            transfer.putParcelableArrayListExtra("uris", shares)
-            transfer.clipData = ClipData.newRawUri("Shared files", shares.first()).also { clip ->
-                for (i in 1 until shares.size) clip.addItem(ClipData.Item(shares[i]))
-            }
-            transfer.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        if (file != null) transfer.putExtra("file", file.id).putExtra("name", file.name).putExtra("size", file.size)
+    private fun startTransfer(transfer: Intent, shares: ArrayList<Uri>?) {
         try {
+            if (!TransferService.submit(this, transfer)) {
+                show("Another transfer is starting. Try again when it finishes.")
+                return
+            }
             feedback = ""
-            startForegroundService(transfer)
             if (shares != null) pending.removeAll(shares.toSet())
         } catch (error: Exception) {
             show(errorMessage(error))

@@ -12,18 +12,19 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.FileOutputStream
+import java.io.FilterOutputStream
 
 class Job(
     val id: String, val pin: String, val name: String, val size: Long, val remoteId: String?,
-    var published: String? = null
+    var published: String? = null, val addressed: Boolean = false
 ) {
     fun json() = JSONObject().put("id", id).put("pin", pin).put("name", name).put("size", size)
-        .put("remote", remoteId).put("published", published)
+        .put("remote", remoteId).put("published", published).put("addressed", addressed)
 
     companion object {
         fun parse(json: JSONObject) = Job(json.getString("id"), json.getString("pin"), json.getString("name"),
             json.getLong("size"), if (json.has("remote")) json.getString("remote") else null,
-            if (json.has("published")) json.getString("published") else null)
+            if (json.has("published")) json.getString("published") else null, json.optBoolean("addressed"))
     }
 }
 
@@ -59,10 +60,33 @@ class Jobs(private val context: Context) {
         val id = newId()
         val name = safeName(metadata?.first ?: "Shared-${id.take(8)}")
         val size = metadata?.second ?: -1L
+        return stageUpload(id, pin, name) { destination ->
+            copySharedFile(uri, destination) { report(name, it, size) }
+        }
+    }
+
+    internal fun stageFolder(pin: String, tree: Uri, report: (String, Long, Long) -> Unit): Job {
+        val folder = DocumentFolder(resolver, tree)
+        val id = newId()
+        val root = safeName(folder.root.name)
+        val name = if (root.toByteArray(Charsets.UTF_8).size <= 251) "$root.zip" else "Folder-${id.take(8)}.zip"
+        return stageUpload(id, pin, name) { destination ->
+            FileOutputStream(destination).use { output ->
+                // Closing the ZIP must leave the file open for sync.
+                folder.zip(object : FilterOutputStream(output) {
+                    override fun close() = flush()
+                    override fun write(bytes: ByteArray, offset: Int, count: Int) = out.write(bytes, offset, count)
+                }) { report(name, it, -1) }
+                output.fd.sync()
+            }
+            destination.length()
+        }
+    }
+
+    private inline fun stageUpload(id: String, pin: String, name: String, write: (File) -> Long): Job {
         val destination = File(dir, id)
         try {
-            val copied = copySharedFile(uri, destination) { report(name, it, size) }
-            return Job(id, pin, name, copied, null)
+            return Job(id, pin, name, write(destination), null)
         } catch (error: Exception) {
             destination.delete()
             throw error
@@ -157,7 +181,7 @@ class Jobs(private val context: Context) {
     }
 
     fun cleanOrphans(jobs: List<Job>) {
-        val ids = jobs.map { it.id }.toSet()
+        val ids = jobs.mapTo(mutableSetOf()) { it.id }
         dir.listFiles()?.forEach { file -> if (validId(file.name) && file.name !in ids) file.delete() }
     }
 }

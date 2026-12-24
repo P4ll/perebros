@@ -1,0 +1,4 @@
+<ImageView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/copy_from_mac" android:layout_width="match_parent" android:layout_height="match_parent"
+    android:contentDescription="@string/widget_name" android:src="@drawable/copy_from_mac"
+    android:scaleType="centerInside" android:background="?android:attr/selectableItemBackgroundBorderless" />

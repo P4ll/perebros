@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import select
@@ -5,6 +6,7 @@ import socket
 import subprocess
 import tempfile
 import unittest
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from http.client import HTTPConnection
@@ -72,27 +74,65 @@ class TransferTest(unittest.TestCase):
         })
         return conn
 
-    def test_share_and_revoke(self):
-        self.start()
-        content = bytes(range(256)) * 1025
-        self.upload(self.mac, 'мой файл.bin', content)
+    def shared_path(self, name, size=None):
         item, = self.request(self.phone, 'state')['files']
-        self.assertEqual(item['name'], 'мой файл.bin')
-        path = 'files/' + item['id']
-        self.assertEqual(self.request(self.phone, path), content)
-        self.request(self.phone, path, 'DELETE', status=404, **TRANSFER)
+        self.assertEqual(item['name'], name)
+        if size is not None:
+            self.assertEqual(item['size'], size)
+        return 'files/' + item['id']
+
+    def revoke(self, path):
         self.request(self.mac, path, 'DELETE', status=204, **TRANSFER)
         self.request(self.phone, path, status=404)
+
+    def subscribe(self, server):
+        conn = HTTPConnection(server.netloc, timeout=5)
+        self.addCleanup(conn.close)
+        conn.request('GET', server.path + 'events')
+        stream = conn.getresponse()
+        self.addCleanup(stream.close)
+        self.assertEqual(stream.headers.get_content_type(), 'text/event-stream')
+        return stream
+
+    def event(self, stream):
+        line = stream.readline()
+        self.assertTrue(line.startswith(b'data: '))
+        self.assertEqual(stream.readline(), b'\n')
+        return json.loads(line[6:])
+
+    def test_folder_share_keeps_tree_and_originals_private_after_revoke(self):
+        folder = self.home / 'Мои фото'
+        album = folder / 'album'
+        album.mkdir(parents=True)
+        picture = album / 'image.jpg'
+        picture.write_bytes(b'original')
+        self.start(folder)
+        path = self.shared_path('Мои фото.zip')
+        with zipfile.ZipFile(io.BytesIO(self.request(self.phone, path))) as archive:
+            name, = [name for name in archive.namelist() if name.endswith('album/image.jpg')]
+            self.assertEqual(archive.read(name), b'original')
+        self.revoke(path)
+        self.assertEqual(picture.read_bytes(), b'original')
+
+    def test_clipboard_shares_only_explicit_mac_text_with_browser_guests(self):
+        self.start()
+        link = 'https://example.org/фото?x=1&y=2'
+        self.request(self.mac, 'text', 'POST', link.encode(), 204, **TRANSFER)
+        message, = self.request(self.phone, 'state')['messages']
+        self.assertEqual(message['text'], link)
+        text = 'private note\nсообщение'
+        self.request(self.phone, 'text', 'POST', text.encode(), 204, **TRANSFER)
+        self.assertEqual(self.request(self.mac, 'state')['messages'][0]['text'], text)
+        self.assertEqual(self.request(self.phone, 'state')['messages'], [message])
+        self.request(self.mac, 'text/' + message['id'], 'DELETE', status=204, **TRANSFER)
+        self.assertFalse(self.request(self.phone, 'state').get('messages'))
 
     def test_original_supports_simultaneous_downloads_and_survives_revoke(self):
         original = self.home / 'тест 1.bin'
         content = bytes(range(251)) * 4096
         original.write_bytes(content)
         self.start(original)
-        item, = self.request(self.phone, 'state')['files']
-        self.assertEqual(item['name'], original.name)
-        self.assertEqual(item['size'], len(content))
-        path = 'files/' + item['id']
+        path = self.shared_path(original.name, len(content))
         ready = Barrier(2, timeout=5)
 
         def download():
@@ -103,8 +143,7 @@ class TransferTest(unittest.TestCase):
             downloads = [pool.submit(download) for _ in range(2)]
             for result in downloads:
                 self.assertEqual(result.result(), content)
-        self.request(self.mac, path, 'DELETE', status=204, **TRANSFER)
-        self.request(self.phone, path, status=404)
+        self.revoke(path)
         self.assertEqual(original.read_bytes(), content)
 
     def test_download_ranges_after_interruption(self):
@@ -130,8 +169,7 @@ class TransferTest(unittest.TestCase):
         original = self.home / 'draft.txt'
         original.write_bytes(b'first')
         self.start(original)
-        item, = self.request(self.phone, 'state')['files']
-        path = 'files/' + item['id']
+        path = self.shared_path(original.name)
         self.assertEqual(self.request(self.phone, path, Range='bytes=0-1', status=206), b'fi')
         modified = original.stat().st_mtime + 5
         original.write_bytes(b'later')
@@ -159,10 +197,12 @@ class TransferTest(unittest.TestCase):
 
     def test_native_pairing_and_control_are_not_exposed_over_wifi_http(self):
         self.start()
-        for path in ('pair', 'android', 'direct', 'restore'):
+        for path in ('pair', 'devices', 'history', 'sync/list', 'photos/2026-12',
+                     'drive/start', 'uploads/' + 'f' * 32):
+            self.request(self.phone, path, status=404)
+        for path in ('pair', 'android', 'direct', 'restore', 'choose', 'stop'):
             self.request(self.phone, path, 'POST', status=404, **TRANSFER)
         self.request(self.phone, 'android', 'DELETE', status=404, **TRANSFER)
-        self.request(self.phone, 'uploads/' + 'f' * 32, status=404)
         self.request(self.phone, 'upload', 'POST', b'x', status=400, **{
             'X-Filename': 'partial.bin', 'X-Upload-Id': 'a' * 32,
             'Content-Range': 'bytes 0-0/2', **TRANSFER,
@@ -176,33 +216,26 @@ class TransferTest(unittest.TestCase):
         self.assertEqual((self.inbox / 'Фото.jpg').read_bytes(), b'original')
         self.assertEqual((self.inbox / 'Фото (1).jpg').read_bytes(), b'')
         self.assertEqual(self.request(self.mac, 'state')['received'][0]['name'], 'Фото (1).jpg')
-        self.assertEqual(self.request(self.phone, 'state'), {'files': []})
+        phone = self.request(self.phone, 'state')
+        self.assertEqual(phone['files'], [])
+        self.assertNotIn('received', phone)
 
     def test_live_updates_connect_and_revoke(self):
         self.start()
-        def subscribe(server):
-            conn = HTTPConnection(server.netloc, timeout=5)
-            self.addCleanup(conn.close)
-            conn.request('GET', server.path + 'events')
-            stream = conn.getresponse()
-            self.addCleanup(stream.close)
-            self.assertEqual(stream.headers.get_content_type(), 'text/event-stream')
-            def event():
-                line = stream.readline()
-                self.assertTrue(line.startswith(b'data: '))
-                self.assertEqual(stream.readline(), b'\n')
-                return json.loads(line[6:])
-            return event
+        desktop = self.subscribe(self.mac)
+        self.assertFalse(self.event(desktop)['connected'])
+        phone = self.subscribe(self.phone)
+        self.assertEqual(self.event(phone)['files'], [])
+        self.assertTrue(self.event(desktop)['connected'])
 
-        desktop = subscribe(self.mac)
-        self.assertFalse(desktop()['connected'])
-        phone = subscribe(self.phone)
-        self.assertEqual(phone(), {'files': []})
-        self.assertTrue(desktop()['connected'])
-        item = self.upload(self.mac, 'новый.txt', b'content')
-        self.assertEqual(phone(), {'files': [item]})
-        self.request(self.mac, 'files/' + item['id'], 'DELETE', status=204, **TRANSFER)
-        self.assertEqual(phone(), {'files': []})
+        content = bytes(range(256)) * 1025
+        item = self.upload(self.mac, 'мой файл.bin', content)
+        self.assertEqual(self.event(phone)['files'], [item])
+        path = self.shared_path('мой файл.bin', len(content))
+        self.request(self.phone, path, 'DELETE', status=404, **TRANSFER)
+        self.assertEqual(self.request(self.phone, path), content)
+        self.revoke(path)
+        self.assertEqual(self.event(phone)['files'], [])
 
     def test_unfinished_upload_does_not_block_or_overwrite_another(self):
         self.start()
@@ -214,7 +247,6 @@ class TransferTest(unittest.TestCase):
         with slow.getresponse() as response:
             self.assertEqual(response.status, 200)
             first = json.load(response)
-        self.assertNotEqual(first['name'], fast['name'])
         self.assertEqual((self.inbox / first['name']).read_bytes(), b'first!')
         self.assertEqual((self.inbox / fast['name']).read_bytes(), b'second')
 
@@ -234,9 +266,6 @@ class TransferTest(unittest.TestCase):
     def test_rejects_unpaired_access_and_invalid_paths(self):
         self.start()
         self.request(self.phone, '/state', status=404)
-        self.request(self.phone, 'pair', status=404)
-        self.request(self.phone, 'choose', 'POST', status=404, **TRANSFER)
-        self.request(self.phone, 'stop', 'POST', status=404, **TRANSFER)
         self.request(self.phone, 'upload', 'POST', b'', status=400,
                      **{'Transfer-Encoding': 'chunked', 'X-Filename': 'bad', **TRANSFER})
         self.request(self.mac, 'state', status=404, Host='example.org')

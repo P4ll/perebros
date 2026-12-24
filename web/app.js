@@ -1,5 +1,7 @@
-import { request, sendBatch, subscribe } from './api.js';
-import { setupPairing, updatePairing } from './pairing.js';
+import { post, request, sendBatch, subscribe } from './api.js';
+import { decorateFile, setupExtras, updateExtras } from './extras.js';
+import { nativePicker, setupPairing, updatePairing } from './pairing.js';
+import { currentRecipient } from './recipients.js';
 import { setupSpeedTest } from './speed.js';
 import {
   $, beginUpload, chooseFile, desktop, render, renderDesktopConnection, renderDownloads,
@@ -8,7 +10,6 @@ import {
 
 let uploading = false;
 let stopped = false;
-let phoneConnected = false;
 
 async function revoke(file) {
   try {
@@ -19,20 +20,25 @@ async function revoke(file) {
 }
 
 function canChoose() {
-  return !uploading && (desktop || phoneConnected);
+  return !uploading && !stopped && Boolean(currentRecipient());
 }
 
 function updateChoose() {
   $('choose').disabled = !canChoose();
 }
 
-async function upload(files) {
-  if (!files.length || stopped || !canChoose()) return;
+async function upload(files, recipient) {
+  if (!files.length || stopped) return;
+  if (!recipient || recipient !== currentRecipient()) {
+    showError('The recipient changed before sending. Choose your recipient and try again.');
+    return;
+  }
+  if (!canChoose()) return;
   uploading = true;
   updateChoose();
   const feedback = beginUpload(files);
   try {
-    await sendBatch(files, feedback);
+    await sendBatch(files, feedback, recipient.id);
   } finally {
     $('progress').hidden = true;
     uploading = false;
@@ -41,12 +47,23 @@ async function upload(files) {
 }
 
 function setupUploads() {
-  $('choose').onclick = chooseFile;
-  updateChoose();
+  let pickerRecipient;
+  $('choose').onclick = () => {
+    if (!canChoose()) return;
+    const recipient = currentRecipient();
+    if (desktop && nativePicker) {
+      post('choose', recipient.id).catch(() => showError('Could not open the file picker. Check your recipient and try again.'));
+    } else {
+      pickerRecipient = recipient;
+      chooseFile();
+    }
+  };
   $('picker').onchange = event => {
-    upload(Array.from(event.target.files));
+    upload(Array.from(event.target.files), pickerRecipient);
+    pickerRecipient = null;
     event.target.value = '';
   };
+  $('picker').oncancel = () => { pickerRecipient = null; };
   window.onbeforeunload = event => {
     if (uploading) {
       event.preventDefault();
@@ -56,17 +73,25 @@ function setupUploads() {
 }
 
 function setupDrop() {
+  let dropRecipient;
   document.ondragover = event => {
     event.preventDefault();
+    if (!event.dataTransfer.types.includes('Files')) return;
+    dropRecipient ??= currentRecipient() ?? false;
     $('drop').classList.add('drag');
   };
   document.ondragleave = event => {
-    if (!event.relatedTarget) $('drop').classList.remove('drag');
+    if (!event.relatedTarget) {
+      dropRecipient = undefined;
+      $('drop').classList.remove('drag');
+    }
   };
   document.ondrop = event => {
     event.preventDefault();
+    if (!event.dataTransfer.types.includes('Files')) return;
     $('drop').classList.remove('drag');
-    upload(Array.from(event.dataTransfer.files));
+    upload(Array.from(event.dataTransfer.files), dropRecipient);
+    dropRecipient = undefined;
   };
 }
 
@@ -84,6 +109,7 @@ async function stopSharing() {
     stopped = true;
     events.close();
     desktopConnection(null);
+    updateExtras(null);
     showStopped();
   } catch {
     showError('Could not reach Perebros.');
@@ -100,21 +126,25 @@ function setupDesktop() {
 }
 
 function setupPhone() {
+  let phoneConnected = false;
   showPhone();
   const updateSpeedTest = setupSpeedTest(() => phoneConnected);
   return state => {
     phoneConnected = Boolean(state);
     updateSpeedTest();
     statusLabel(phoneConnected ? 'Connected to Mac' : 'Disconnected. Rescan the current Mac QR if needed.', phoneConnected ? 'online' : 'offline');
-    updateChoose();
   };
 }
 
+setupExtras(updateChoose);
 setupUploads();
 const connection = desktop ? setupDesktop() : setupPhone();
 const events = subscribe(state => {
-  render(state, revoke);
+  render(state, revoke, decorateFile);
   connection(state);
+  updateExtras(state);
 }, () => {
-  if (!stopped) connection(null);
+  if (stopped) return;
+  connection(null);
+  updateExtras(null);
 });

@@ -9,7 +9,13 @@
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" android:usesPermissionFlags="neverForLocation" />
     <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.ACCESS_MEDIA_LOCATION" />
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-feature android:name="android.hardware.wifi.direct" android:required="false" />
@@ -36,7 +42,30 @@
                 <data android:mimeType="*/*" />
             </intent-filter>
         </activity>
+        <receiver android:name=".ClipboardWidget" android:exported="false"
+            android:label="@string/widget_name" android:icon="@drawable/copy_from_mac">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/clipboard_widget" />
+        </receiver>
+        <activity android:name=".ClipboardWidgetSetup" android:exported="true"
+            android:theme="@android:style/Theme.Material.Light.Dialog.NoActionBar"
+            android:excludeFromRecents="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" />
+            </intent-filter>
+        </activity>
         <activity android:name=".ScanActivity" android:exported="false" android:screenOrientation="portrait" />
+        <activity android:name=".PreviewActivity" android:theme="@style/Perebros" android:exported="false" />
+        <activity android:name=".SyncActivity" android:exported="false" />
+        <activity android:name=".PhotoActivity" android:exported="false" />
+        <activity android:name=".DriveActivity" android:exported="false" />
         <service android:name=".TransferService" android:exported="false" android:foregroundServiceType="dataSync" />
+        <service android:name=".DriveService" android:exported="false" android:foregroundServiceType="dataSync" />
+        <service android:name=".SyncJobService" android:exported="false" android:permission="android.permission.BIND_JOB_SERVICE" />
+        <service android:name=".PhotoJobService" android:exported="false" android:permission="android.permission.BIND_JOB_SERVICE" />
+        <provider android:name=".PhotoProvider" android:authorities="app.perebros.photos"
+            android:exported="false" android:grantUriPermissions="true" />
     </application>
 </manifest>

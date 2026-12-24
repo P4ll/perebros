@@ -1,4 +1,5 @@
 use super::Client;
+use crate::application::MAX_TEXT;
 use crate::domain::{UploadName, lower_hex};
 use crate::infrastructure::stream::Transport;
 use crate::uploads::Chunk;
@@ -74,9 +75,18 @@ impl<'a> Request<'a> {
         if req.method != "GET" && req.header("X-Transfer") != Some("1") {
             return Err("403 Forbidden");
         }
-        let upload = req.method == "POST" && matches!(req.path, "upload" | "speed");
+        let accepts_body = req.method == "POST"
+            && (matches!(req.path, "upload" | "speed" | "text")
+                || req.path.starts_with("sync/")
+                || req.path.starts_with("photos/"));
         if req.header("Transfer-Encoding").is_some()
-            || (!upload && !matches!(req.header("Content-Length"), None | Some("0")))
+            || req.header("Content-Length").is_some_and(|value| {
+                if accepts_body {
+                    number(value).is_none()
+                } else {
+                    value != "0"
+                }
+            })
         {
             return Err(BAD_REQUEST);
         }
@@ -87,21 +97,32 @@ impl<'a> Request<'a> {
     }
 
     pub fn header(&self, name: &str) -> Option<&str> {
-        let mut values = self
-            .headers
-            .iter()
-            .filter(|h| h.name.eq_ignore_ascii_case(name));
-        let first = values.next()?;
-        if values.next().is_some() {
-            return Some("");
+        header_value(self.headers, name)
+    }
+
+    pub fn device_name(&self) -> Result<Option<String>, &'static str> {
+        let Some(encoded) = self.header("X-Device-Name") else {
+            return Ok(None);
+        };
+        let decoded = decode_component(encoded).ok_or(BAD_REQUEST)?;
+        let name = decoded.trim();
+        if name.is_empty() || decoded.len() > 120 || decoded.chars().any(|c| {
+            c.is_control() || matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        }) {
+            return Err(BAD_REQUEST);
         }
-        Some(std::str::from_utf8(first.value).unwrap_or(""))
+        Ok(Some(name.to_owned()))
+    }
+
+    pub fn text_length(&self) -> Option<usize> {
+        self.header("Content-Length")
+            .and_then(number)
+            .filter(|&size| (1..=MAX_TEXT as u64).contains(&size))
+            .map(|size| size as usize)
     }
 
     pub fn upload<'b>(&'b self, owner: Option<&'b str>) -> Option<Upload<'b>> {
-        let decoded = percent_decode_str(self.header("X-Filename")?)
-            .decode_utf8()
-            .ok()?;
+        let decoded = decode_component(self.header("X-Filename")?)?;
         let name = UploadName::parse(decoded)?;
         let size = number(self.header("Content-Length")?)?;
         let id = self.header("X-Upload-Id");
@@ -161,7 +182,27 @@ impl<'a> Request<'a> {
     }
 }
 
-fn number(s: &str) -> Option<u64> {
+// Duplicate and malformed headers must not be treated as absent.
+pub(super) fn header_value<'a>(headers: &[httparse::Header<'a>], name: &str) -> Option<&'a str> {
+    let mut values = headers.iter().filter(|h| h.name.eq_ignore_ascii_case(name));
+    let first = values.next()?;
+    if values.next().is_some() {
+        return Some("");
+    }
+    Some(std::str::from_utf8(first.value).unwrap_or(""))
+}
+
+pub(super) fn decode_component(encoded: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let bytes = encoded.as_bytes();
+    for (i, byte) in bytes.iter().enumerate() {
+        if *byte == b'%' && !bytes.get(i + 1..i + 3)?.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+    }
+    percent_decode_str(encoded).decode_utf8().ok()
+}
+
+pub(super) fn number(s: &str) -> Option<u64> {
     if s.bytes().all(|c| c.is_ascii_digit()) {
         s.parse().ok()
     } else {

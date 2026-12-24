@@ -90,7 +90,7 @@ impl Direct {
         } else {
             None
         };
-        if services.choose.is_none() {
+        if services.native.is_none() {
             return reject(client, "409 Conflict").await;
         }
         #[cfg(target_os = "macos")]

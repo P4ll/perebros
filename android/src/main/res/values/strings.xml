@@ -1,0 +1,11 @@
+<resources>
+    <string name="widget_name">Copy from Mac</string>
+    <string name="widget_description">Copy text or a link from a paired Mac to this phone.</string>
+    <string name="widget_setup">Choose a Mac. In its Perebros menu, enable Allow Reading Mac Clipboard for this phone.</string>
+    <string name="widget_pair">Pair a Mac in Perebros, then add the widget again.</string>
+    <string name="widget_denied">On your Mac, open Perebros → Allow Reading Mac Clipboard and select this phone.</string>
+    <string name="widget_unavailable">No shareable text on the Mac. Copy text or a link up to 64 KB.</string>
+    <string name="widget_update">Update Perebros on the Mac to use this widget.</string>
+    <string name="widget_offline">Mac unavailable. Check Wi-Fi and open Perebros on the Mac.</string>
+    <string name="widget_copied">Copied from Mac</string>
+</resources>

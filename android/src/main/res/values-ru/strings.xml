@@ -1,0 +1,11 @@
+<resources>
+    <string name="widget_name">Скопировать с Mac</string>
+    <string name="widget_description">Копирует текст или ссылку из буфера Mac в буфер телефона.</string>
+    <string name="widget_setup">Выберите Mac. В меню Perebros на Mac включите Allow Reading Mac Clipboard для этого телефона.</string>
+    <string name="widget_pair">Подключите Mac в Perebros и добавьте виджет заново.</string>
+    <string name="widget_denied">На Mac откройте Perebros → Allow Reading Mac Clipboard и выберите этот телефон.</string>
+    <string name="widget_unavailable">Нет доступного текста. Скопируйте на Mac текст или ссылку до 64 КБ.</string>
+    <string name="widget_update">Обновите Perebros на Mac для работы виджета.</string>
+    <string name="widget_offline">Mac недоступен. Проверьте Wi-Fi и запустите Perebros на Mac.</string>
+    <string name="widget_copied">Скопировано с Mac</string>
+</resources>

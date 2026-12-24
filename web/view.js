@@ -50,7 +50,7 @@ export function renderSpeedTraffic(bytes) {
   $('speed-traffic').textContent = `${formatTraffic(bytes)} each way, ${formatTraffic(bytes * 2)} total plus overhead. No files are saved.`;
 }
 
-function formatSize(bytes) {
+export function formatSize(bytes) {
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
   let unit = 0;
   while (bytes >= 1000 && unit < units.length - 1) {
@@ -100,14 +100,14 @@ export function beginUpload(files) {
   };
 }
 
-export function fileRow(file, onRemove) {
+export function fileRow(file, onRemove, decorate) {
   const row = $('entry').content.firstElementChild.cloneNode(true);
   row.querySelector('b').textContent = file.name;
   const saved = !desktop && !file.id;
   row.querySelector('small').textContent = formatSize(file.size) + (saved ? ' · Saved to Mac' : '');
   if (!file.id) return row;
   const action = document.createElement(desktop ? 'button' : 'a');
-  const path = 'files/' + file.id;
+  const path = 'files/' + encodeURIComponent(file.id);
   if (desktop) {
     action.title = 'Stop sharing';
     action.innerHTML = '<svg><use href="#close"/></svg>';
@@ -120,6 +120,7 @@ export function fileRow(file, onRemove) {
   }
   action.setAttribute('aria-label', action.title + ': ' + file.name);
   row.append(action);
+  decorate?.(row, file);
   return row;
 }
 
@@ -129,21 +130,21 @@ let previousOutgoing;
 function sameFiles(previous, files) {
   return previous?.length === files.length && previous.every((file, index) => {
     const next = files[index];
-    return file.id === next.id && file.name === next.name && file.size === next.size;
+    return file.id === next.id && file.name === next.name && file.size === next.size && file.target === next.target;
   });
 }
 
-export function render(state, onRemove) {
+export function render(state, onRemove, decorate) {
   const incoming = desktop ? state.received : state.files;
   if (!sameFiles(previousIncoming, incoming)) {
     previousIncoming = incoming;
-    $('received').replaceChildren(...incoming.map(file => fileRow(file)));
+    $('received').replaceChildren(...incoming.map(file => fileRow(file, null, decorate)));
     $('empty').hidden = incoming.length > 0;
     document.body.classList.toggle('has-files', incoming.length > 0);
   }
   if (desktop && !sameFiles(previousOutgoing, state.files)) {
     previousOutgoing = state.files;
-    $('sent').replaceChildren(...state.files.map(file => fileRow(file, onRemove)));
+    $('sent').replaceChildren(...state.files.map(file => fileRow(file, onRemove, decorate)));
   }
 }
 

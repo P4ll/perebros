@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Handler
@@ -12,7 +13,7 @@ import android.os.IBinder
 import android.os.Looper
 import java.util.concurrent.Executors
 
-private const val CHANNEL = "transfers"
+internal const val TRANSFER_CHANNEL = "transfers"
 private const val NOTIFICATION = 1
 private const val PAUSE = "pause"
 private const val USE_DIRECT = "use-direct"
@@ -20,7 +21,7 @@ private const val USE_LAN = "use-lan"
 
 @Suppress("DEPRECATION")
 fun Intent.uriList(key: String): ArrayList<Uri>? = getParcelableArrayListExtra<Uri>(key)
-    ?.filterIsInstance<Uri>()?.let(::ArrayList)
+    ?.filterIsInstanceTo(ArrayList<Uri>())
 
 class TransferService : Service() {
     data class Status(
@@ -29,7 +30,8 @@ class TransferService : Service() {
         val decision: Boolean = false,
         val done: Long = 0,
         val size: Long = -1,
-        val metrics: CopyMetrics? = null
+        val metrics: CopyMetrics? = null,
+        val listening: Boolean = false
     )
 
     companion object {
@@ -38,6 +40,26 @@ class TransferService : Service() {
         @Volatile var status = Status()
             private set
         @Volatile private var active: TransferService? = null
+        private var listener: TransferService? = null
+        private var starting = false
+
+        internal fun submit(context: Context, intent: Intent): Boolean {
+            if (starting || status.running) return false
+            starting = true
+            try {
+                context.startForegroundService(intent)
+            } catch (error: Exception) {
+                starting = false
+                throw error
+            }
+            return true
+        }
+
+        internal fun receive(context: Context, pin: String, file: RemoteFile) {
+            if (starting || status.running) return
+            val intent = context.transferIntent(pin).putExtra("automatic", true).putDownload(file)
+            listener?.startTransfer(intent) ?: runCatching { submit(context, intent) }
+        }
 
         fun observe(callback: (Status) -> Unit) {
             observer.add(callback)
@@ -50,13 +72,13 @@ class TransferService : Service() {
     }
 
     private val worker = Executors.newSingleThreadExecutor()
-    private val control = TransferControl(::dispatch)
+    private var control = TransferControl(::dispatch)
     private lateinit var notifications: NotificationManager
 
     override fun onCreate() {
         super.onCreate()
         notifications = getSystemService(NotificationManager::class.java)
-        notifications.createNotificationChannel(NotificationChannel(CHANNEL, "File transfers", NotificationManager.IMPORTANCE_LOW))
+        notifications.createNotificationChannel(NotificationChannel(TRANSFER_CHANNEL, "File transfers", NotificationManager.IMPORTANCE_LOW))
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -66,25 +88,52 @@ class TransferService : Service() {
             PAUSE -> control.pause()
             USE_DIRECT -> choose(true)
             USE_LAN -> choose(false)
-            else -> if (intent != null && active == null) startTransfer(intent)
+            LISTEN -> startListening()
+            STOP_LISTENING -> stopListening()
+            else -> {
+                starting = false
+                if (intent != null && active == null) startTransfer(intent)
+            }
         }
         return START_NOT_STICKY
+    }
+
+    private fun startListening() {
+        listener = this
+        startForeground(NOTIFICATION, notification(status.copy(listening = true)))
+        Lan.hold(applicationContext, this)
+        InboxWatcher.background(this, true)
+        dispatch(status)
+    }
+
+    private fun stopListening() {
+        if (detachListener()) dispatch(status)
+        if (active == null && !starting) stopForegroundSession()
+    }
+
+    private fun detachListener(): Boolean {
+        if (listener !== this) return false
+        listener = null
+        InboxWatcher.background(this, false)
+        return true
     }
 
     private fun startTransfer(intent: Intent) {
         val pin = intent.getStringExtra("pin")
         if (pin == null || !validPin(pin)) {
-            stopSelf()
+            if (listener !== this) stopForegroundSession()
             return
         }
         val mode = intent.getStringExtra("mode") ?: LAN
+        val operation = TransferControl(::dispatch)
+        control = operation
         active = this
-        val starting = Status("Preparing transfer…", running = true)
-        startForeground(NOTIFICATION, notification(starting))
-        dispatch(starting)
+        val progress = Status("Preparing transfer…", running = true, listening = listener === this)
+        startForeground(NOTIFICATION, notification(progress))
+        dispatch(progress)
         Lan.hold(applicationContext, this)
         worker.execute {
-            val result = runTransfer(this, pin, mode, intent, control)
+            val result = runTransfer(this, pin, mode, intent, operation)
             main.post { finishTransfer(result) }
         }
     }
@@ -92,27 +141,34 @@ class TransferService : Service() {
     private fun finishTransfer(result: String) {
         if (active !== this) return
         active = null
-        stopForeground(STOP_FOREGROUND_REMOVE)
         dispatch(Status(result))
+        if (listener !== this) stopForegroundSession()
+    }
+
+    private fun stopForegroundSession() {
+        stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
     private fun dispatch(value: Status) {
-        val render = {
-            if (active === this || !value.running) {
-                status = value
-                if (value.running) notifications.notify(NOTIFICATION, notification(value))
-                observer.toList().forEach { it(value) }
-            }
+        if (Looper.myLooper() != main.looper) {
+            main.post { dispatch(value) }
+            return
         }
-        if (Looper.myLooper() == main.looper) render() else main.post(render)
+        if (value.running && active !== this) return
+        val listening = listener === this
+        val current = if (value.listening == listening) value else value.copy(listening = listening)
+        status = current
+        if (current.running || current.listening) notifications.notify(NOTIFICATION, notification(current))
+        observer.toList().forEach { it(current) }
     }
 
     private fun notification(value: Status): Notification {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        val text = value.text + (value.metrics?.let { " · ${it.label()}" } ?: "")
-        val builder = Notification.Builder(this, CHANNEL)
+        val text = if (!value.running && value.listening) "Listening for items from paired Macs"
+            else value.text + (value.metrics?.let { " · ${it.label()}" } ?: "")
+        val builder = Notification.Builder(this, TRANSFER_CHANNEL)
             .setSmallIcon(android.R.drawable.ic_menu_share)
             .setContentTitle("Perebros")
             .setContentText(text)
@@ -121,11 +177,12 @@ class TransferService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setVisibility(Notification.VISIBILITY_PRIVATE)
-            .setProgress(100, percent(value.done, value.size), value.size < 0)
+        if (value.running) builder.setProgress(100, percent(value.done, value.size), value.size < 0)
+        if (value.listening) builder.addAction(action(4, STOP_LISTENING, "Stop listening"))
         if (value.decision) {
             builder.addAction(action(1, USE_DIRECT, "Use Direct"))
             builder.addAction(action(2, USE_LAN, "Use LAN"))
-        } else {
+        } else if (value.running) {
             builder.addAction(action(3, PAUSE, "Pause"))
         }
         return builder.build()
@@ -147,9 +204,12 @@ class TransferService : Service() {
         control.pause()
         Lan.release(this)
         worker.shutdownNow()
+        val wasListening = detachListener()
         if (active === this) {
             active = null
             dispatch(Status("Transfer paused. Open Perebros to resume."))
+        } else if (wasListening) {
+            dispatch(status)
         }
         super.onDestroy()
     }

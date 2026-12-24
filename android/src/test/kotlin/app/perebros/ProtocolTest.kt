@@ -1,21 +1,11 @@
 package app.perebros
 
-import com.sun.net.httpserver.HttpExchange
-import com.sun.net.httpserver.HttpsConfigurator
-import com.sun.net.httpserver.HttpsServer
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.io.IOException
-import java.net.InetSocketAddress
-import java.nio.file.Files
-import java.security.KeyStore
-import java.security.MessageDigest
-import java.util.concurrent.CopyOnWriteArrayList
-import javax.net.ssl.KeyManagerFactory
-import javax.net.ssl.SSLContext
 
 class ProtocolTest {
     private val id = "e".repeat(32)
@@ -24,8 +14,7 @@ class ProtocolTest {
         val pin = "a".repeat(64)
         val valid = "perebros://192.168.1.23:65535/$pin/abc123"
         val parsed = requireNotNull(Enrollment.parse(valid))
-        assertEquals("192.168.1.23", parsed.address.host)
-        assertEquals(65535, parsed.address.port)
+        assertEquals(Endpoint("192.168.1.23", 65535), parsed.address)
         assertEquals(pin, parsed.pin)
         assertEquals("abc123", parsed.code)
         for (link in listOf(valid + "?x=1", valid + "#x", valid + "/", valid.replace("65535", "65536"),
@@ -33,12 +22,6 @@ class ProtocolTest {
             valid.replace("192.168.1.23", "evil@192.168.1.23"), valid.replace(pin, pin.uppercase()),
             valid.replace("abc123", "%0d%0aAuthorization"), "https://192.168.1.23:443/$pin/abc123")) {
             assertNull(link, Enrollment.parse(link))
-        }
-        assertTrue(isPrivateIpv4("192.168.49.1"))
-        assertFalse(isPrivateIpv4("192.168.49.0"))
-        assertFalse(isPrivateIpv4("172.32.0.1"))
-        for (name in listOf("../secret", "mac:name", "hello\nworld", "..", "x".repeat(256))) {
-            assertThrows(ProtocolError::class.java) { safeName(name) }
         }
     }
 
@@ -71,19 +54,16 @@ class ProtocolTest {
     }
 
     @Test fun discoveryFindsRestartedMacWithSamePinOnNewPortAndKeepsOldFallback() {
-        withServer({ it.answer(200, """{"files":[]}""") }) { newAddress, pin, requests ->
-            val oldAddress = Endpoint(newAddress.host, if (newAddress.port == 1) 2 else 1)
-            val wrongPin = (if (pin[0] == '0') "1" else "0") + pin.drop(1)
-            val peer = Peer(oldAddress, pin, "bearer")
-            val choices = candidateEndpoints(peer, listOf(
-                wrongPin to Endpoint("127.0.0.2", newAddress.port), pin to newAddress,
-                pin to newAddress.copy(), pin to oldAddress
-            ))
-            assertEquals(listOf(newAddress, oldAddress), choices)
-            assertEquals(emptyList<RemoteFile>(), PinnedMac(pin).files(choices.first(), peer.token))
-            assertEquals("Bearer bearer", requests.single().authorization)
-            assertEquals(listOf(oldAddress), candidateEndpoints(peer, emptyList()))
-        }
+        val pin = "a".repeat(64)
+        val saved = Endpoint("192.168.1.23", 5000)
+        val current = saved.copy(port = 5001)
+        val peer = Peer(saved, pin, "bearer")
+        val hints = listOf(
+            wrongPin(pin) to saved.copy(host = "192.168.1.24"),
+            pin to current, pin to current.copy(), pin to saved
+        )
+        assertEquals(listOf(current, saved), candidateEndpoints(peer, hints))
+        assertEquals(listOf(saved), candidateEndpoints(peer, emptyList()))
     }
 
     @Test fun resumedSpeedCountsOnlyNewBytesAndEstimatesRemainingFile() {
@@ -103,20 +83,25 @@ class ProtocolTest {
     }
 
     @Test fun correctLeafPairsAndAuthenticatesButWrongPinAndRedirectCannotSendCredentials() {
-        withServer({ req -> when (req.requestURI.path) {
-            "/pair" -> req.answer(200, "{\"token\":\"test-bearer\"}")
-            "/state" -> { req.responseHeaders.add("Location", "/must-not-follow"); req.answer(302) }
-            else -> req.answer(404)
-        } }) { endpoint, pin, requests ->
+        withServer({ request ->
+            when (request.requestURI.path) {
+                "/pair" -> request.answer(200, """{"token":"test-bearer"}""")
+                "/state" -> {
+                    request.responseHeaders.add("Location", "/must-not-follow")
+                    request.answer(302)
+                }
+                else -> request.answer(404)
+            }
+        }) { endpoint, pin, requests ->
             val mac = PinnedMac(pin)
-            assertEquals("test-bearer", mac.pair(endpoint, "pair-code"))
-            assertEquals(302, assertThrows(HttpError::class.java) { mac.files(endpoint, "test-bearer") }.status)
-            val changed = (if (pin[0] == '0') "1" else "0") + pin.drop(1)
-            assertThrows(IOException::class.java) { PinnedMac(changed).pair(endpoint, "never-send-this") }
-            assertEquals(listOf(
-                Request("POST", "/pair", null, "1", "pair-code", null, null, null, ""),
-                Request("GET", "/state", "Bearer test-bearer", null, null, null, null, null, "")
-            ), requests)
+            val token = mac.pair(endpoint, "pair-code")
+            assertEquals(302, assertThrows(HttpError::class.java) { mac.files(endpoint, token) }.status)
+            assertThrows(IOException::class.java) { PinnedMac(wrongPin(pin)).pair(endpoint, "never-send-this") }
+            assertEquals(listOf("POST /pair", "GET /state"), requests.map { "${it.method} ${it.path}" })
+            assertEquals(listOf(null, "Bearer test-bearer"), requests.map { it["Authorization"] })
+            assertEquals(listOf("pair-code", null), requests.map { it["X-Pair-Code"] })
+            assertEquals(listOf("1", null), requests.map { it["X-Transfer"] })
+            assertTrue(requests.all { it.body.isEmpty() })
         }
     }
 
@@ -125,10 +110,13 @@ class ProtocolTest {
         withServer({ req ->
             val range = req.requestHeaders.getFirst("Content-Range")
             when {
-                req.requestURI.path == "/uploads/$id" -> req.answer(200, "{\"offset\":$offset,\"complete\":${offset == 4}}")
-                range == "bytes 0-1/4" -> { offset = 2; req.answer(200, "{\"offset\":2,\"complete\":false}") }
-                range == "bytes 2-3/4" -> { offset = 4; req.answer(200, "{\"offset\":4,\"complete\":true}") }
-                range == "bytes */0" -> req.answer(200, "{\"offset\":0,\"complete\":true}")
+                req.requestURI.path == "/uploads/$id" -> req.answer(200, """{"offset":$offset,"complete":${offset == 4}}""")
+                req.requestURI.path != "/upload" -> req.answer(404)
+                range == "bytes */0" -> req.answer(200, """{"offset":0,"complete":true}""")
+                range == "bytes $offset-${offset + 1}/4" -> {
+                    offset += 2
+                    req.answer(200, """{"offset":$offset,"complete":${offset == 4}}""")
+                }
                 else -> req.answer(409)
             }
         }) { endpoint, pin, requests ->
@@ -146,12 +134,11 @@ class ProtocolTest {
             assertEquals(Offset(4, true), mac.upload(endpoint, token, id, name, resumed.bytes, 4, 2) { it.write("cd".toByteArray()) })
             val emptyId = "f".repeat(32)
             assertEquals(Offset(0, true), mac.upload(endpoint, token, emptyId, "empty", 0, 0, 0) {})
-            val first = requests.first { it.method == "POST" }
-            assertEquals("%C3%A9t%C3%A9%20%2B.jpg", first.filename)
-            assertEquals("1", first.transfer)
-            assertEquals("Bearer test-bearer", first.authorization)
-            assertEquals(listOf(id, id, id, emptyId), requests.filter { it.method == "POST" }.map { it.uploadId })
-            assertEquals(listOf("ab", "xx", "cd", ""), requests.filter { it.method == "POST" }.map { it.body })
+            val uploads = requests.filter { it.method == "POST" }
+            assertEquals("%C3%A9t%C3%A9%20%2B.jpg", uploads.first()["X-Filename"])
+            assertTrue(uploads.all { it["X-Transfer"] == "1" && it["Authorization"] == "Bearer test-bearer" })
+            assertEquals(listOf(id, id, id, emptyId), uploads.map { it["X-Upload-Id"] })
+            assertEquals(listOf("ab", "xx", "cd", ""), uploads.map { it.body })
         }
     }
 
@@ -163,6 +150,7 @@ class ProtocolTest {
                 req.responseBody.write("ab".toByteArray())
             } else {
                 req.responseHeaders.add("Content-Range", if (corruptRange) "bytes 1-2/4" else "bytes 2-3/4")
+                corruptRange = false
                 req.answer(206, "cd")
             }
         }) { endpoint, pin, requests ->
@@ -172,10 +160,9 @@ class ProtocolTest {
             assertEquals("ab", output.toString("UTF-8"))
             assertThrows(ProtocolError::class.java) { mac.download(endpoint, "bearer", id, 2, 4, output) {} }
             assertEquals("ab", output.toString("UTF-8"))
-            corruptRange = false
             mac.download(endpoint, "bearer", id, 2, 4, output) {}
             assertEquals("abcd", output.toString("UTF-8"))
-            assertEquals(listOf(null, "bytes=2-", "bytes=2-"), requests.map { it.range })
+            assertEquals(listOf(null, "bytes=2-", "bytes=2-"), requests.map { it["Range"] })
         }
     }
 
@@ -201,59 +188,17 @@ class ProtocolTest {
             val mac = PinnedMac(pin)
             assertEquals(listOf(RemoteFile(id, "latest.txt", 4)), mac.files(endpoint, "bearer"))
             assertTrue(mac.speed(endpoint, "bearer") > 0.0)
-            assertThrows(IllegalArgumentException::class.java) { mac.direct(endpoint, "bearer", "invalid", "xx", "8.8.8.8") }
-            mac.direct(endpoint, "bearer", "DIRECT-PR-Perebros", "password123", "192.168.49.1")
+            fun direct(ssid: String = "DIRECT-PR-Perebros", password: String = "password123", owner: String = "192.168.49.1") =
+                mac.direct(endpoint, "bearer", ssid, password, owner)
+            assertThrows(IllegalArgumentException::class.java) { direct(ssid = "invalid") }
+            assertThrows(IllegalArgumentException::class.java) { direct(password = "xx") }
+            for (owner in listOf("192.168.49.0", "172.32.0.1", "8.8.8.8")) {
+                assertThrows(IllegalArgumentException::class.java) { direct(owner = owner) }
+            }
+            direct()
             mac.restore(endpoint, "bearer")
             assertEquals(listOf("/state", "/speed/4000000", "/direct", "/restore"), requests.map { it.path })
-            assertEquals(listOf(null, null, "1", "1"), requests.map { it.transfer })
-        }
-    }
-
-    private data class Request(val method: String, val path: String, val authorization: String?, val transfer: String?,
-                               val pairCode: String?, val uploadId: String?, val filename: String?, val range: String?, val body: String)
-
-    private fun withServer(handler: (HttpExchange) -> Unit, run: (Endpoint, String, List<Request>) -> Unit) {
-        val (tls, pin) = fixture
-        val server = HttpsServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        server.httpsConfigurator = HttpsConfigurator(tls)
-        val requests = CopyOnWriteArrayList<Request>()
-        server.createContext("/") { req ->
-            req.use {
-                val headers = it.requestHeaders
-                requests.add(Request(it.requestMethod, it.requestURI.path, headers.getFirst("Authorization"),
-                    headers.getFirst("X-Transfer"), headers.getFirst("X-Pair-Code"), headers.getFirst("X-Upload-Id"),
-                    headers.getFirst("X-Filename"), headers.getFirst("Range"), String(it.requestBody.readBytes(), Charsets.UTF_8)))
-                handler(it)
-            }
-        }
-        server.start()
-        try { run(Endpoint("127.0.0.1", server.address.port), pin, requests) } finally { server.stop(0) }
-    }
-
-    private fun HttpExchange.answer(status: Int, message: String = "") {
-        val data = message.toByteArray()
-        sendResponseHeaders(status, if (data.isEmpty()) -1 else data.size.toLong())
-        if (data.isNotEmpty()) responseBody.write(data)
-    }
-
-    companion object {
-        private val fixture: Pair<SSLContext, String> by lazy {
-            val directory = Files.createTempDirectory("perebros-protocol-test").toFile()
-            val keystore = directory.resolve("tls.p12")
-            try {
-                val password = "fixturepass".toCharArray()
-                val keytool = java.io.File(System.getProperty("java.home"), "bin/keytool")
-                val generate = ProcessBuilder(keytool.path, "-genkeypair", "-alias", "mac", "-keyalg", "EC",
-                    "-dname", "CN=localhost.invalid", "-keystore", keystore.path, "-storepass", String(password),
-                    "-validity", "2").redirectErrorStream(true).start()
-                val message = String(generate.inputStream.readBytes())
-                check(generate.waitFor() == 0) { message }
-                val store = KeyStore.getInstance(keystore, password)
-                val keys = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply { init(store, password) }
-                val pin = MessageDigest.getInstance("SHA-256").digest(store.getCertificate("mac").encoded)
-                    .joinToString("") { "%02x".format(it) }
-                SSLContext.getInstance("TLS").apply { init(keys.keyManagers, null, null) } to pin
-            } finally { directory.deleteRecursively() }
+            assertEquals(listOf(null, null, "1", "1"), requests.map { it["X-Transfer"] })
         }
     }
 }

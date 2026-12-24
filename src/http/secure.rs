@@ -6,13 +6,14 @@ pub use bonjour::Advertisement;
 #[cfg(not(target_os = "macos"))]
 pub struct Advertisement;
 
-use crate::domain::lower_hex;
+use crate::application::{ClipboardAccess, Session};
+use crate::domain::{hex, lower_hex};
+use crate::infrastructure::private::{self, open_private, read_private, write_private};
 use ring::digest::{SHA256, digest};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions};
+use serde::{Deserialize, Serialize};
+use std::fs::File;
 use std::io;
 use std::net::SocketAddrV4;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -31,6 +32,7 @@ pub struct Identity {
     tls: TlsAcceptor,
     pin: String,
     directory: PathBuf,
+    session: Arc<Session>,
     state: Mutex<State>,
     _lock: File,
 }
@@ -38,7 +40,60 @@ pub struct Identity {
 #[derive(Default)]
 struct State {
     invite: Option<Invite>,
-    trusted: Vec<Hash>,
+    trusted: Vec<Trusted>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum Trusted {
+    Device {
+        hash: Hash,
+        name: Option<String>,
+        #[serde(default)]
+        clipboard: bool,
+    },
+    Legacy(Hash),
+}
+
+impl Trusted {
+    fn hash(&self) -> &Hash {
+        match self {
+            Self::Device { hash, .. } | Self::Legacy(hash) => hash,
+        }
+    }
+
+    fn name(&self) -> Option<&str> {
+        match self {
+            Self::Device { name, .. } => name.as_deref(),
+            Self::Legacy(_) => None,
+        }
+    }
+
+    fn clipboard(&self) -> bool {
+        matches!(
+            self,
+            Self::Device {
+                clipboard: true,
+                ..
+            }
+        )
+    }
+
+    fn id(&self) -> String {
+        hex(&self.hash()[..16])
+    }
+
+    fn display_name(&self, id: &str) -> String {
+        self.name()
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("Android {}", &id[..8]))
+    }
+
+    fn register(&self, session: &Session) {
+        let id = self.id();
+        let name = self.display_name(&id);
+        session.register_device(id, name);
+    }
 }
 
 struct Invite {
@@ -82,33 +137,27 @@ impl KeyMaterial {
 }
 
 impl Identity {
-    pub fn open() -> io::Result<Self> {
-        let support = std::env::home_dir()
-            .ok_or_else(|| io::Error::other("Home directory not found"))?
-            .join("Library/Application Support");
-        fs::create_dir_all(&support)?;
-        Self::open_at(support.join("Perebros"))
+    pub fn open(session: Arc<Session>) -> io::Result<Self> {
+        Self::open_at(private::support_directory()?, session)
     }
 
-    fn open_at(directory: PathBuf) -> io::Result<Self> {
-        match DirBuilder::new().mode(0o700).create(&directory) {
-            Ok(()) => (),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => (),
-            Err(err) => return Err(err),
-        }
-        let metadata = fs::symlink_metadata(&directory)?;
-        require_private(&metadata, metadata.is_dir())?;
+    pub(super) fn open_at(directory: PathBuf, session: Arc<Session>) -> io::Result<Self> {
+        let directory = private::directory(directory)?;
         let lock = open_private(&directory.join(".companion-lock"), true)?;
         lock.try_lock().map_err(io::Error::from)?;
 
         let key = KeyMaterial::load_or_create(&directory.join(IDENTITY_FILE))?;
         let pin = hex(&hash(&key.certificate));
         let tls = key.into_acceptor()?;
-        let trusted = read_private(&directory.join(TRUST_FILE))?.unwrap_or_default();
+        let trusted: Vec<Trusted> = read_private(&directory.join(TRUST_FILE))?.unwrap_or_default();
+        for device in &trusted {
+            device.register(&session);
+        }
         Ok(Self {
             tls,
             pin,
             directory,
+            session,
             state: Mutex::new(State {
                 invite: None,
                 trusted,
@@ -119,6 +168,21 @@ impl Identity {
 
     pub async fn accept(&self, tcp: TcpStream) -> io::Result<TlsStream<TcpStream>> {
         self.tls.accept(tcp).await
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_connector(&self) -> tokio_rustls::TlsConnector {
+        let key: KeyMaterial = read_private(&self.directory.join(IDENTITY_FILE))
+            .unwrap()
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(key.certificate.into()).unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(tls_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tokio_rustls::TlsConnector::from(Arc::new(config))
     }
 
     pub fn invite(&self, addr: SocketAddrV4) -> String {
@@ -134,7 +198,7 @@ impl Identity {
         format!("perebros://{addr}/{}/{code}", self.pin)
     }
 
-    pub fn pair(&self, code: &str) -> io::Result<Option<String>> {
+    pub fn pair(&self, code: &str, name: Option<String>) -> io::Result<Option<String>> {
         if !lower_hex(code, 32) {
             return Ok(None);
         }
@@ -148,31 +212,82 @@ impl Identity {
         let mut bytes = [0; 32];
         getrandom::fill(&mut bytes).map_err(|err| io::Error::other(err.to_string()))?;
         let token = hex(&bytes);
-        state.trusted.push(hash(token.as_bytes()));
+        state.trusted.push(Trusted::Device {
+            hash: hash(token.as_bytes()),
+            name,
+            clipboard: false,
+        });
         if let Err(err) = write_private(&self.directory.join(TRUST_FILE), &state.trusted) {
             state.trusted.pop();
             return Err(err);
         }
+        state.trusted.last().unwrap().register(&self.session);
         state.invite = None;
         Ok(Some(token))
     }
 
+    pub fn authenticate(&self, token: &str, name: Option<String>) -> io::Result<Option<String>> {
+        if !lower_hex(token, 64) {
+            return Ok(None);
+        }
+        let hash = hash(token.as_bytes());
+        let mut state = self.state.lock().unwrap();
+        let Some(index) = state.trusted.iter().position(|item| item.hash() == &hash) else {
+            return Ok(None);
+        };
+        if let Some(name) = name
+            && state.trusted[index].name() != Some(&name)
+        {
+            let clipboard = state.trusted[index].clipboard();
+            self.update_device(&mut state, index, Some(name), clipboard)?;
+            state.trusted[index].register(&self.session);
+        }
+        Ok(Some(state.trusted[index].id()))
+    }
+
+    fn update_device(
+        &self,
+        state: &mut State,
+        index: usize,
+        name: Option<String>,
+        clipboard: bool,
+    ) -> io::Result<()> {
+        let hash = *state.trusted[index].hash();
+        let previous = std::mem::replace(
+            &mut state.trusted[index],
+            Trusted::Device {
+                hash,
+                name,
+                clipboard,
+            },
+        );
+        if let Err(err) = write_private(&self.directory.join(TRUST_FILE), &state.trusted) {
+            state.trusted[index] = previous;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", test))]
     pub fn trusted(&self, token: &str) -> bool {
-        lower_hex(token, 64)
-            && self
-                .state
+        lower_hex(token, 64) && {
+            let hash = hash(token.as_bytes());
+            self.state
                 .lock()
                 .unwrap()
                 .trusted
-                .contains(&hash(token.as_bytes()))
+                .iter()
+                .any(|device| device.hash() == &hash)
+        }
     }
 
     pub fn forget(&self) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
         if !state.trusted.is_empty() {
-            write_private(&self.directory.join(TRUST_FILE), &[] as &[Hash])?;
+            write_private(&self.directory.join(TRUST_FILE), &[] as &[Trusted])?;
         }
         *state = State::default();
+        self.session.forget_devices();
         Ok(())
     }
 
@@ -194,6 +309,31 @@ impl Identity {
     }
 }
 
+impl ClipboardAccess for Identity {
+    fn clipboard_allowed(&self, id: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .trusted
+            .iter()
+            .any(|device| device.clipboard() && device.id() == id)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn toggle_clipboard(&self, id: &str) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let index = state
+            .trusted
+            .iter()
+            .position(|device| device.id() == id)
+            .ok_or(io::ErrorKind::NotFound)?;
+        let device = &state.trusted[index];
+        let name = device.name().map(str::to_owned);
+        let allow = !device.clipboard();
+        self.update_device(&mut state, index, name, allow)
+    }
+}
+
 #[allow(
     deprecated,
     reason = "Ring is the selected backend; post-quantum algorithms are not used"
@@ -204,67 +344,6 @@ fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
 
 fn hash(bytes: &[u8]) -> Hash {
     digest(&SHA256, bytes).as_ref().try_into().unwrap()
-}
-
-fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut result = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        result.push(DIGITS[(byte >> 4) as usize].into());
-        result.push(DIGITS[(byte & 0x0f) as usize].into());
-    }
-    result
-}
-
-fn require_private(metadata: &Metadata, expected_type: bool) -> io::Result<()> {
-    if !expected_type
-        || metadata.uid() != unsafe { libc::geteuid() }
-        || metadata.mode() & 0o077 != 0
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Perebros companion storage must be private and owned by the current user",
-        ));
-    }
-    Ok(())
-}
-
-fn open_private(path: &Path, create: bool) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(create)
-        .create(create)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    let metadata = file.metadata()?;
-    require_private(&metadata, metadata.is_file())?;
-    Ok(file)
-}
-
-fn read_private<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
-    match open_private(path, false) {
-        Ok(file) => serde_json::from_reader(io::BufReader::new(file))
-            .map(Some)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid companion storage")),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err),
-    }
-}
-
-fn write_private(path: &Path, data: &(impl Serialize + ?Sized)) -> io::Result<()> {
-    let mut temp = tempfile::Builder::new()
-        .permissions(Permissions::from_mode(0o600))
-        .tempfile_in(path.parent().unwrap())?;
-    {
-        use std::io::Write;
-        let mut output = io::BufWriter::new(temp.as_file_mut());
-        serde_json::to_writer(&mut output, data)?;
-        output.flush()?;
-    }
-    temp.as_file().sync_all()?;
-    temp.persist(path)?;
-    Ok(())
 }
 
 #[cfg(test)]

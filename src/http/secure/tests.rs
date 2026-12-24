@@ -1,10 +1,14 @@
 use super::*;
-use std::os::unix::fs::symlink;
+use std::fs::{self, Permissions};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio_rustls::TlsConnector;
 
 const ADDR: SocketAddrV4 = SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 4343);
+
+fn open(directory: PathBuf) -> io::Result<Identity> {
+    Identity::open_at(directory, Arc::default())
+}
 
 fn code(url: &str) -> &str {
     url.rsplit_once('/').unwrap().1
@@ -18,15 +22,15 @@ fn pin(url: &str) -> &str {
 fn trust_and_certificate_survive_restart_until_forgotten() {
     let temp = tempfile::tempdir().unwrap();
     let directory = temp.path().join("Perebros");
-    let identity = Identity::open_at(directory.clone()).unwrap();
+    let identity = open(directory.clone()).unwrap();
     let first = identity.invite(ADDR);
     assert!(first.starts_with("perebros://127.0.0.1:4343/"));
     assert!(lower_hex(pin(&first), 64));
     assert!(lower_hex(code(&first), 32));
     assert!(!identity.trusted(code(&first)));
-    let a = identity.pair(code(&first)).unwrap().unwrap();
+    let a = identity.pair(code(&first), None).unwrap().unwrap();
     let b = identity
-        .pair(code(&identity.invite(ADDR)))
+        .pair(code(&identity.invite(ADDR)), None)
         .unwrap()
         .unwrap();
     assert!(a != b && lower_hex(&a, 64) && lower_hex(&b, 64));
@@ -34,9 +38,9 @@ fn trust_and_certificate_survive_restart_until_forgotten() {
     let pending = identity.invite(ADDR);
     drop(identity);
 
-    let identity = Identity::open_at(directory.clone()).unwrap();
+    let identity = open(directory.clone()).unwrap();
     assert!(identity.trusted(&a) && identity.trusted(&b));
-    assert!(identity.pair(code(&pending)).unwrap().is_none());
+    assert!(identity.pair(code(&pending), None).unwrap().is_none());
     let latest = identity.invite(ADDR);
     assert_eq!(pin(&first), pin(&latest));
     for name in [IDENTITY_FILE, TRUST_FILE, ".companion-lock"] {
@@ -52,14 +56,14 @@ fn trust_and_certificate_survive_restart_until_forgotten() {
             .contains(&a)
     );
     identity.forget().unwrap();
-    assert!(identity.pair(code(&latest)).unwrap().is_none());
+    assert!(identity.pair(code(&latest), None).unwrap().is_none());
     assert!(!identity.trusted(&a) && !identity.trusted(&b));
     drop(identity);
 
-    let identity = Identity::open_at(directory).unwrap();
+    let identity = open(directory).unwrap();
     assert!(!identity.trusted(&a) && !identity.trusted(&b));
     let new = identity
-        .pair(code(&identity.invite(ADDR)))
+        .pair(code(&identity.invite(ADDR)), None)
         .unwrap()
         .unwrap();
     assert!(identity.trusted(&new));
@@ -68,37 +72,37 @@ fn trust_and_certificate_survive_restart_until_forgotten() {
 #[test]
 fn invitation_rotates_expires_cancels_and_cannot_be_replayed() {
     let temp = tempfile::tempdir().unwrap();
-    let identity = Identity::open_at(temp.path().join("Perebros")).unwrap();
+    let identity = open(temp.path().join("Perebros")).unwrap();
     let replaced = identity.invite(ADDR);
     let cancelled = identity.invite(ADDR);
-    assert!(identity.pair(code(&replaced)).unwrap().is_none());
+    assert!(identity.pair(code(&replaced), None).unwrap().is_none());
     identity.cancel_invite();
-    assert!(identity.pair(code(&cancelled)).unwrap().is_none());
+    assert!(identity.pair(code(&cancelled), None).unwrap().is_none());
     let expired = identity.invite_at(ADDR, Instant::now() - Duration::from_secs(120));
-    assert!(identity.pair(code(&expired)).unwrap().is_none());
+    assert!(identity.pair(code(&expired), None).unwrap().is_none());
     let active = identity.invite(ADDR);
-    assert!(identity.pair("invalid").unwrap().is_none());
+    assert!(identity.pair("invalid", None).unwrap().is_none());
     std::thread::scope(|scope| {
-        let first = scope.spawn(|| identity.pair(code(&active)).unwrap());
-        let second = identity.pair(code(&active)).unwrap();
+        let first = scope.spawn(|| identity.pair(code(&active), None).unwrap());
+        let second = identity.pair(code(&active), None).unwrap();
         let first = first.join().unwrap();
         assert!(first.is_some() ^ second.is_some());
         assert!(identity.trusted(&first.or(second).unwrap()));
     });
-    assert!(identity.pair(code(&active)).unwrap().is_none());
+    assert!(identity.pair(code(&active), None).unwrap().is_none());
 }
 
 #[test]
 fn failed_trust_write_does_not_spend_the_invite() {
     let temp = tempfile::tempdir().unwrap();
     let directory = temp.path().join("Perebros");
-    let identity = Identity::open_at(directory.clone()).unwrap();
+    let identity = open(directory.clone()).unwrap();
     let pending = identity.invite(ADDR);
     let trust = directory.join(TRUST_FILE);
     fs::create_dir(&trust).unwrap();
-    assert!(identity.pair(code(&pending)).is_err());
+    assert!(identity.pair(code(&pending), None).is_err());
     fs::remove_dir(trust).unwrap();
-    let token = identity.pair(code(&pending)).unwrap().unwrap();
+    let token = identity.pair(code(&pending), None).unwrap().unwrap();
     assert!(identity.trusted(&token));
 }
 
@@ -106,12 +110,12 @@ fn failed_trust_write_does_not_spend_the_invite() {
 fn refuses_unsafe_storage_paths_and_concurrent_trust_writers() {
     let temp = tempfile::tempdir().unwrap();
     let directory = temp.path().join("Perebros");
-    let identity = Identity::open_at(directory.clone()).unwrap();
-    assert!(Identity::open_at(directory.clone()).is_err());
+    let identity = open(directory.clone()).unwrap();
+    assert!(open(directory.clone()).is_err());
     drop(identity);
     fs::set_permissions(&directory, Permissions::from_mode(0o755)).unwrap();
     assert_eq!(
-        Identity::open_at(directory.clone()).err().unwrap().kind(),
+        open(directory.clone()).err().unwrap().kind(),
         io::ErrorKind::PermissionDenied
     );
     fs::set_permissions(&directory, Permissions::from_mode(0o700)).unwrap();
@@ -119,32 +123,61 @@ fn refuses_unsafe_storage_paths_and_concurrent_trust_writers() {
     let original = directory.join("original");
     fs::rename(&key, &original).unwrap();
     symlink(&original, &key).unwrap();
-    assert!(Identity::open_at(directory.clone()).is_err());
+    assert!(open(directory.clone()).is_err());
     assert!(key.is_symlink());
     assert!(original.is_file());
+}
+
+#[test]
+fn core_legacy_trust_learns_and_persists_labels_without_exposing_tokens() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path().join("Perebros");
+    let token = "0123456789abcdef".repeat(4);
+    let digest = hash(token.as_bytes());
+    private::directory(directory.clone()).unwrap();
+    write_private(&directory.join(TRUST_FILE), &[digest]).unwrap();
+    let session = Arc::new(Session::default());
+    let identity = Identity::open_at(directory.clone(), session.clone()).unwrap();
+    // First 32 lowercase SHA-256 digits of the ASCII token, not its decoded bytes.
+    let id = "a8ae6e6ee929abea3afcfc5258c8ccd6";
+    assert_eq!(session.devices(), [(id.into(), "Android a8ae6e6e".into())]);
+    assert!(!identity.clipboard_allowed(id));
+    identity.toggle_clipboard(id).unwrap();
+    assert_eq!(
+        identity
+            .authenticate(&token, Some("Téléphone".into()))
+            .unwrap()
+            .as_deref(),
+        Some(id)
+    );
+    drop(identity);
+    let session = Arc::new(Session::default());
+    let identity = Identity::open_at(directory.clone(), session.clone()).unwrap();
+    assert_eq!(session.devices(), [(id.into(), "Téléphone".into())]);
+    assert!(identity.clipboard_allowed(id));
+    assert!(
+        !fs::read_to_string(directory.join(TRUST_FILE))
+            .unwrap()
+            .contains(&token)
+    );
+    identity.forget().unwrap();
+    assert!(session.devices().is_empty());
+    assert!(identity.authenticate(&token, None).unwrap().is_none());
+    assert!(!identity.clipboard_allowed(id));
+    assert!(identity.toggle_clipboard(id).is_err());
 }
 
 #[tokio::test]
 async fn tls_grants_a_connection_for_the_certificate_in_the_invite() {
     let temp = tempfile::tempdir().unwrap();
     let directory = temp.path().join("Perebros");
-    let identity = Identity::open_at(directory.clone()).unwrap();
+    let identity = open(directory.clone()).unwrap();
     let listener = TcpListener::bind((*ADDR.ip(), 0)).await.unwrap();
     let std::net::SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
         unreachable!()
     };
     let invite = identity.invite(addr);
-    let material = read_private::<KeyMaterial>(&directory.join(IDENTITY_FILE))
-        .unwrap()
-        .unwrap();
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add(material.certificate.into()).unwrap();
-    let config = rustls::ClientConfig::builder_with_provider(tls_provider())
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let connector = TlsConnector::from(Arc::new(config));
+    let connector = identity.test_connector();
     let server = async {
         let mut stream = identity
             .accept(listener.accept().await.unwrap().0)

@@ -1,12 +1,16 @@
 mod direct;
+mod drive;
+mod photos;
+mod preview;
 mod request;
 mod response;
 mod routes;
 mod secure;
+mod sync;
 #[cfg(test)]
 mod tests;
 
-use crate::application::Session;
+use crate::application::{DesktopActions, Session};
 use crate::domain::{Peer, secret};
 use crate::infrastructure::{stream::timed, system};
 use crate::uploads::Uploads;
@@ -25,11 +29,11 @@ type Client<S> = BufReader<S>;
 
 struct Services {
     session: Arc<Session>,
-    identity: Option<Identity>,
+    identity: Option<Arc<Identity>>,
     revoked: watch::Sender<()>,
     uploads: Uploads,
     direct: direct::Direct,
-    choose: Option<fn()>,
+    native: Option<DesktopActions>,
 }
 
 pub struct Server {
@@ -39,6 +43,11 @@ pub struct Server {
 }
 
 impl Server {
+    #[cfg(target_os = "macos")]
+    pub fn clipboard_access(&self) -> Option<Arc<dyn crate::application::ClipboardAccess>> {
+        Some(self.services.identity.as_ref()?.clone())
+    }
+
     pub async fn shutdown(mut self) -> io::Result<()> {
         self.tasks.shutdown().await;
         self.services.direct.restore().await
@@ -55,19 +64,21 @@ struct Endpoint {
 pub async fn start(
     device: Option<String>,
     session: Arc<Session>,
-    choose: Option<fn()>,
+    native: Option<DesktopActions>,
 ) -> io::Result<Server> {
     let desktop = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let addr = desktop.local_addr()?;
+    let identity = Identity::open(session.clone())
+        .map(Arc::new)
+        .map_err(|e| eprintln!("Android pairing unavailable: {e}"))
+        .ok();
     let services = Arc::new(Services {
         session,
-        identity: Identity::open()
-            .map_err(|e| eprintln!("Android pairing unavailable: {e}"))
-            .ok(),
+        identity,
         revoked: watch::Sender::new(()),
         uploads: Uploads::default(),
         direct: direct::Direct::default(),
-        choose,
+        native,
     });
     let mut tasks = JoinSet::new();
     tasks.spawn(serve(desktop, Peer::Desktop, "/".into(), services.clone()));

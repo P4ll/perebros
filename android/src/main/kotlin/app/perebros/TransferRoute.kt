@@ -1,6 +1,7 @@
 package app.perebros
 
 import android.content.Context
+import android.os.Build
 import android.os.SystemClock
 import java.io.IOException
 import java.util.Locale
@@ -27,7 +28,7 @@ internal class TransferRoute(
 
     fun onNetwork(mode: String, transfer: () -> String): String {
         val lan = retry("Finding the paired Mac…") {
-            contact { mac.files(it, token) }.first
+            contact { mac.files(it, token, Build.MODEL) }.first
         }
         val result = try {
             if (mode == DIRECT || mode == AUTO) tryDirect(lan, mode == AUTO)
@@ -43,27 +44,30 @@ internal class TransferRoute(
             val lanSpeed = if (automatic) {
                 control.update("Measuring the existing LAN connection…")
                 mac.speed(lan, token)
-            } else 0.0
+            } else null
             control.checkpoint()
             val group = DirectLink(context.applicationContext)
             link = group
             val address = group.switch(mac, peer, lan, control::update, control::checkpoint).address
             direct = address
-            if (!automatic) return
-
-            control.update("Measuring Wi-Fi Direct…")
-            val directSpeed = mac.speed(address, token)
-            if (directSpeed >= lanSpeed * 1.20 && control.prompt(
-                    "Wi-Fi Direct: ${rate(directSpeed)}; LAN: ${rate(lanSpeed)}. Use Wi-Fi Direct?")) return
-
-            restore(lan)
-            note = " Used ordinary LAN (${rate(lanSpeed)} vs ${rate(directSpeed)} on Wi-Fi Direct).$note"
+            if (lanSpeed != null) compareLinks(lan, lanSpeed, address)
         } catch (error: InterruptedException) {
             throw error
         } catch (error: Exception) {
             restore(lan)
             note = " Wi-Fi Direct unavailable; used ordinary LAN. ${errorMessage(error)}$note"
         }
+    }
+
+    private fun compareLinks(lan: Endpoint, lanSpeed: Double, address: Endpoint) {
+        control.update("Measuring Wi-Fi Direct…")
+        val directSpeed = mac.speed(address, token)
+        val lanRate = rate(lanSpeed)
+        val directRate = rate(directSpeed)
+        if (directSpeed >= lanSpeed * 1.20 && control.prompt("Wi-Fi Direct: $directRate; LAN: $lanRate. Use Wi-Fi Direct?")) return
+
+        restore(lan)
+        note = " Used ordinary LAN ($lanRate vs $directRate on Wi-Fi Direct).$note"
     }
 
     private fun rate(value: Double) = String.format(Locale.US, "%.1f MB/s", value / 1_000_000)

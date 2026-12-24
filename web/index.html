@@ -56,6 +56,14 @@
     </aside>
     <section id="out" class="card">
       <h2><span class="badge"><svg><use href="#up"/></svg></span><span id="out-title">To phone</span></h2>
+      <div class="desktop">
+        <label class="extra-field" for="target">Send files and text to
+          <select id="target" aria-describedby="target-help">
+            <option value="">Public share</option>
+          </select>
+        </label>
+        <p id="target-help" class="feedback" dir="auto" role="status"></p>
+      </div>
       <div id="drop">
         <svg class="art" viewBox="0 0 132 96" aria-hidden="true">
           <defs>
@@ -73,6 +81,7 @@
         <strong id="drop-label">Drop files here</strong>
         <input type="file" id="picker" multiple hidden>
         <button id="choose" class="primary" disabled><svg><use href="#plus"/></svg>Choose files</button>
+        <p id="folder-hint" class="desktop feedback" hidden>The Mac file picker can select folders too. Folders are shared as ZIP files.</p>
       </div>
       <div id="progress" hidden>
         <div id="upload-label" role="status" dir="auto"></div>
@@ -91,6 +100,27 @@
       <ul id="received"></ul>
       <div id="empty"><svg><use href="#inbox"/></svg><span>Files from your phone will appear here</span></div>
     </section>
+    <section class="card" aria-labelledby="text-title">
+      <h2 id="text-title"><span class="badge"><svg><use href="#link"/></svg></span>Clipboard &amp; links</h2>
+      <p>Paste text or a link and send it manually. Perebros never syncs your clipboard automatically.</p>
+      <form id="text-form">
+        <label class="extra-field" for="text-draft">Text or link</label>
+        <textarea id="text-draft" rows="3" dir="auto"></textarea>
+        <div class="extra-actions">
+          <button id="text-paste" class="secondary" type="button">Paste from clipboard</button>
+          <button id="text-send" class="primary" type="submit" disabled>Send text</button>
+        </div>
+      </form>
+      <p id="text-status" class="feedback" role="status"></p>
+      <p id="text-empty">No messages yet.</p>
+      <ul id="messages" aria-label="Text messages" aria-live="polite"></ul>
+    </section>
+    <details id="history" class="desktop card">
+      <summary>Transfer history</summary>
+      <button id="history-refresh" class="secondary" disabled>Refresh history</button>
+      <p id="history-status" class="feedback" role="status"></p>
+      <ul id="history-list" aria-label="Completed file transfers"></ul>
+    </details>
     <details id="speed-test" class="card" hidden>
       <summary>Connection speed test</summary>
       <p>Measures this browser’s Wi-Fi or hotspot connection to your Mac, not Wi-Fi Direct. Pause other transfers for a useful result.</p>
@@ -115,6 +145,20 @@
       <p id="speed-status" class="feedback" role="status"></p>
     </details>
   </main>
+  <dialog id="preview-dialog" aria-labelledby="preview-title">
+    <form method="dialog" class="row">
+      <h2 id="preview-title" dir="auto"></h2>
+      <button class="secondary" autofocus>Close</button>
+    </form>
+    <div id="preview-media"></div>
+    <p id="preview-error" class="feedback" role="status"></p>
+  </dialog>
+  <dialog id="copy-dialog" aria-labelledby="copy-title">
+    <h2 id="copy-title">Copy text</h2>
+    <label class="extra-field" for="copy-text">Use your device’s Copy command on the selected text.</label>
+    <textarea id="copy-text" dir="auto" rows="4" readonly></textarea>
+    <form method="dialog"><button class="secondary">Close</button></form>
+  </dialog>
   <template id="entry">
     <li><svg><use href="#file"/></svg><div><b dir="auto"></b><small></small></div></li>
   </template>

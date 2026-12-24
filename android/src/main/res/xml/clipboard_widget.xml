@@ -1,0 +1,10 @@
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:minWidth="40dp" android:minHeight="40dp"
+    android:targetCellWidth="1" android:targetCellHeight="1"
+    android:widgetCategory="home_screen" android:widgetFeatures="reconfigurable"
+    android:configure="app.perebros.ClipboardWidgetSetup"
+    android:initialLayout="@layout/clipboard_widget"
+    android:previewLayout="@layout/clipboard_widget"
+    android:previewImage="@drawable/copy_from_mac"
+    android:description="@string/widget_description"
+    android:updatePeriodMillis="0" />

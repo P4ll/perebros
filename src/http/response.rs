@@ -1,9 +1,12 @@
 use super::Client;
+use super::request::Request;
 use crate::application::{Download, Session};
-use crate::domain::{Peer, SharedFile};
+use crate::domain::{Audience, DownloadPeer, SharedFile};
 use crate::infrastructure::stream::{self, Transport, timed};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use std::borrow::Cow;
 use std::io;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -28,6 +31,11 @@ pub(super) fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         "view.js" => (JS, include_bytes!("../../web/view.js")),
         "pairing.js" => (JS, include_bytes!("../../web/pairing.js")),
         "speed.js" => (JS, include_bytes!("../../web/speed.js")),
+        "extras.js" => (JS, include_bytes!("../../web/extras.js")),
+        "content.js" => (JS, include_bytes!("../../web/content.js")),
+        "history.js" => (JS, include_bytes!("../../web/history.js")),
+        "recipients.js" => (JS, include_bytes!("../../web/recipients.js")),
+        "preview.js" => (JS, include_bytes!("../../web/preview.js")),
         _ => return None,
     })
 }
@@ -71,17 +79,57 @@ pub(super) async fn download(
     client: &mut Client<impl Transport>,
     session: &Session,
     item: Arc<SharedFile>,
-    req: &super::request::Request<'_>,
-) -> io::Result<()> {
-    let name = utf8_percent_encode(&item.info.name, NON_ALPHANUMERIC);
+    req: &Request<'_>,
+    audience: Audience<'_>,
+    preview: bool,
+) -> io::Result<bool> {
     let size = item.info.size;
     // A selected original can be edited between requests. Never splice two versions.
     if let Some(modified) = item.modified {
         let metadata = item.file.metadata()?;
         if metadata.len() != size || metadata.modified()? != modified {
-            return reject(client, "409 Conflict").await;
+            reject(client, "409 Conflict").await?;
+            return Ok(false);
         }
     }
+    let (content_type, disposition) = if preview {
+        let file = item.clone();
+        let kind = tokio::task::spawn_blocking(move || super::preview::kind(&file)).await??;
+        let Some(kind) = kind else {
+            reject(client, "415 Unsupported Media Type").await?;
+            return Ok(false);
+        };
+        (kind, "inline")
+    } else {
+        ("application/octet-stream", "attachment")
+    };
+    let socket = client.get_mut();
+    let Some(bytes) = send_download_headers(socket, &item, req, content_type, disposition).await?
+    else {
+        return Ok(true);
+    };
+    if preview {
+        stream::download(socket, item, bytes.range, |_, _, _| {}).await?;
+    } else {
+        send_attachment(socket, session, item, audience, bytes).await?;
+    }
+    Ok(true)
+}
+
+struct DownloadBytes {
+    range: Range<u64>,
+    partial: bool,
+    open_ended: bool,
+}
+
+async fn send_download_headers(
+    socket: &mut impl Transport,
+    item: &SharedFile,
+    req: &Request<'_>,
+    content_type: &str,
+    disposition: &str,
+) -> io::Result<Option<DownloadBytes>> {
+    let size = item.info.size;
     let etag = format!("\"{}\"", item.id);
     let partial =
         req.header("Range").is_some() && req.header("If-Range").is_none_or(|value| value == etag);
@@ -90,7 +138,8 @@ pub(super) async fn download(
             let head = format!(
                 "HTTP/1.1 416 Range Not Satisfiable\r\n{HEADERS}Content-Range: bytes */{size}\r\nContent-Length: 0\r\n\r\n"
             );
-            return timed(client.get_mut().write_all(head.as_bytes())).await;
+            timed(socket.write_all(head.as_bytes())).await?;
+            return Ok(None);
         };
         let header = format!(
             "Content-Range: bytes {}-{}/{size}\r\n",
@@ -101,16 +150,84 @@ pub(super) async fn download(
     } else {
         ("200 OK", String::new(), 0..size)
     };
+    let name = utf8_percent_encode(&item.info.name, NON_ALPHANUMERIC);
     let head = format!(
-        "HTTP/1.1 {status}\r\n{HEADERS}{content_range}Accept-Ranges: bytes\r\nETag: {etag}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename*=UTF-8''{name}\r\n\r\n",
+        "HTTP/1.1 {status}\r\n{HEADERS}{content_range}Accept-Ranges: bytes\r\nETag: {etag}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nContent-Disposition: {disposition}; filename*=UTF-8''{name}\r\n\r\n",
         range.end - range.start
     );
-    timed(client.get_mut().write_all(head.as_bytes())).await?;
+    timed(socket.write_all(head.as_bytes())).await?;
+    Ok(Some(DownloadBytes {
+        range,
+        partial,
+        open_ended: partial
+            && req
+                .header("Range")
+                .is_some_and(|range| range.ends_with('-')),
+    }))
+}
+
+async fn send_attachment(
+    socket: &mut impl Transport,
+    session: &Session,
+    item: Arc<SharedFile>,
+    audience: Audience<'_>,
+    bytes: DownloadBytes,
+) -> io::Result<()> {
+    let DownloadBytes {
+        range,
+        partial,
+        open_ended,
+    } = bytes;
+    let peer = match audience {
+        Audience::Device(id) => Some(DownloadPeer::Device(Cow::Borrowed(id))),
+        _ => socket
+            .plain()
+            .and_then(|tcp| tcp.peer_addr().ok())
+            .map(|addr| DownloadPeer::Address(addr.ip())),
+    };
+    let resume = open_ended
+        && range.start != 0
+        && peer
+            .as_ref()
+            .is_some_and(|peer| item.can_resume(peer, range.start));
+    // A media/range probe is not a completed download unless it resumes an interrupted one.
+    let attachment = !partial || resume;
+    let mut completion = Completion {
+        file: &item,
+        peer: peer.filter(|_| attachment),
+        offset: range.start,
+        finished: false,
+    };
+    let start = range.start;
     let mut progress = Download::new(session);
-    stream::download(client.get_mut(), item, range, |name, size, bytes| {
+    stream::download(socket, item.clone(), range, |name, size, bytes| {
+        completion.offset = start + bytes;
         progress.progress(name, size, bytes);
     })
-    .await
+    .await?;
+    if attachment {
+        timed(socket.flush()).await?;
+        completion.finished = true;
+        drop(completion);
+        drop(progress);
+        session.sent(&item.info).await;
+    }
+    Ok(())
+}
+
+struct Completion<'a> {
+    file: &'a SharedFile,
+    peer: Option<DownloadPeer<'a>>,
+    offset: u64,
+    finished: bool,
+}
+
+impl Drop for Completion<'_> {
+    fn drop(&mut self) {
+        if let Some(peer) = &self.peer {
+            self.file.download_ended(peer, self.offset, self.finished);
+        }
+    }
 }
 
 pub(super) async fn speed(client: &mut Client<impl Transport>, mut size: usize) -> io::Result<()> {
@@ -128,22 +245,22 @@ pub(super) async fn speed(client: &mut Client<impl Transport>, mut size: usize) 
     Ok(())
 }
 
-pub(super) fn snapshot(session: &Session, peer: Peer) -> Vec<u8> {
-    serde_json::to_vec(&session.state().snapshot(peer)).unwrap()
+pub(super) fn snapshot(session: &Session, audience: Audience<'_>) -> Vec<u8> {
+    serde_json::to_vec(&session.state().snapshot(audience)).unwrap()
 }
 
 pub(super) async fn events(
     client: &mut Client<impl Transport>,
     session: &Session,
-    peer: Peer,
+    audience: Audience<'_>,
 ) -> io::Result<()> {
-    let _phone = (peer == Peer::Phone).then(|| session.connect());
+    let _phone = (audience == Audience::Browser).then(|| session.connect());
     let mut changes = session.subscribe();
     let head = format!(
         "HTTP/1.1 200 OK\r\n{HEADERS}Content-Type: text/event-stream\r\nConnection: close\r\n\r\n"
     );
     timed(client.get_mut().write_all(head.as_bytes())).await?;
-    let mut files_revision = None;
+    let mut previous_revision = None;
     changes.mark_changed();
     loop {
         tokio::select! {
@@ -151,12 +268,12 @@ pub(super) async fn events(
             _ = changes.changed() => {
                 let state = {
                     let state = changes.borrow_and_update();
-                    let revision = state.files_revision();
-                    if peer == Peer::Phone && files_revision == Some(revision) {
+                    let revision = state.feed_revision(audience);
+                    if audience != Audience::Desktop && previous_revision == Some(revision) {
                         continue;
                     }
-                    files_revision = Some(revision);
-                    serde_json::to_vec(&state.snapshot(peer))?
+                    previous_revision = Some(revision);
+                    serde_json::to_vec(&state.snapshot(audience))?
                 };
                 let socket = client.get_mut();
                 timed(socket.write_all(b"data: ")).await?;

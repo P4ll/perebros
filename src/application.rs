@@ -1,19 +1,40 @@
-use crate::domain::{FileInfo, Peer, SharedFile, UploadName};
-use crate::infrastructure::{storage, stream};
-use serde::Serialize;
+mod history;
+mod messages;
+
+pub use messages::MAX_TEXT;
+use messages::Message;
+
+use crate::domain::{Audience, FileInfo, Peer, SharedFile, UploadName, lower_hex};
+use crate::infrastructure::{private, storage, stream};
+use history::{Direction, Entry, History};
+use serde::{Serialize, Serializer};
 use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddrV4;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tempfile::TempPath;
 use tokio::io::AsyncRead;
 use tokio::sync::{Notify, watch};
+
+pub struct DesktopActions {
+    pub choose: fn(Option<String>),
+    pub read_clipboard: fn() -> tokio::sync::oneshot::Receiver<Option<String>>,
+}
+
+pub trait ClipboardAccess: Send + Sync {
+    fn clipboard_allowed(&self, id: &str) -> bool;
+    #[cfg(any(target_os = "macos", test))]
+    fn toggle_clipboard(&self, id: &str) -> io::Result<()>;
+}
 
 #[derive(Default)]
 pub struct State {
     sent: VecDeque<Arc<SharedFile>>,
-    files_revision: u64,
+    public_revision: u64,
+    messages: VecDeque<Message>,
+    devices: Vec<Device>,
     received: VecDeque<Arc<FileInfo>>,
     phones: usize,
     network: u64,
@@ -32,8 +53,29 @@ struct Transfer {
 }
 
 #[derive(Serialize)]
-pub struct Snapshot<'a> {
-    files: &'a VecDeque<Arc<SharedFile>>,
+pub struct Device {
+    id: String,
+    name: String,
+    #[serde(skip)]
+    revision: u64,
+}
+
+struct Visible<I>(I);
+
+impl<I> Serialize for Visible<I>
+where
+    I: Iterator + Clone,
+    I::Item: Serialize,
+{
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.clone())
+    }
+}
+
+#[derive(Serialize)]
+struct Snapshot<'a, F: Serialize, M: Serialize> {
+    files: F,
+    messages: M,
     #[serde(skip_serializing_if = "Option::is_none")]
     received: Option<&'a VecDeque<Arc<FileInfo>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -47,8 +89,56 @@ pub struct Snapshot<'a> {
 }
 
 impl State {
-    pub fn files_revision(&self) -> u64 {
-        self.files_revision
+    pub fn feed_revision(&self, audience: Audience<'_>) -> (u64, u64) {
+        (
+            self.public_revision,
+            match audience {
+                Audience::Device(id) => self.device(id).map_or(0, |device| device.revision),
+                _ => 0,
+            },
+        )
+    }
+
+    pub fn devices(&self) -> &[Device] {
+        &self.devices
+    }
+
+    pub fn device_name(&self, id: &str) -> Option<&str> {
+        self.device(id).map(|device| device.name.as_str())
+    }
+
+    fn device(&self, id: &str) -> Option<&Device> {
+        self.devices.iter().find(|device| device.id == id)
+    }
+
+    fn touch(&mut self, target: Option<&str>) {
+        if let Some(id) = target {
+            if let Some(device) = self.devices.iter_mut().find(|device| device.id == id) {
+                device.revision += 1;
+            }
+        } else {
+            self.public_revision += 1;
+        }
+    }
+
+    fn validate_target(&self, target: Option<&str>) -> io::Result<()> {
+        if target.is_some_and(|id| !lower_hex(id, 32)) {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid device ID",
+            ))
+        } else if target.is_some_and(|id| self.device(id).is_none()) {
+            Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Paired device not found",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn received_count(&self) -> u64 {
+        self.received.len() as u64
     }
 
     pub fn phone_url(&self) -> Option<&str> {
@@ -63,10 +153,19 @@ impl State {
         self.phones > 0
     }
 
-    pub fn snapshot(&self, peer: Peer) -> Snapshot<'_> {
-        let desktop = peer == Peer::Desktop;
+    pub fn snapshot<'a>(&'a self, audience: Audience<'a>) -> impl Serialize + 'a {
+        let desktop = audience == Audience::Desktop;
         Snapshot {
-            files: &self.sent,
+            files: Visible(
+                self.sent
+                    .iter()
+                    .filter(move |file| audience.sees(file.target.as_deref())),
+            ),
+            messages: Visible(
+                self.messages
+                    .iter()
+                    .filter(move |msg| msg.visible_to(audience)),
+            ),
             received: desktop.then_some(&self.received),
             connected: desktop.then_some(self.connected()),
             network: desktop.then_some(self.network),
@@ -87,9 +186,71 @@ pub enum Upload {
 pub struct Session {
     state: watch::Sender<State>,
     stop: Notify,
+    history: Arc<History>,
 }
 
 impl Session {
+    pub fn open() -> Self {
+        let history = match private::support_directory() {
+            Ok(dir) => History::Disk(dir),
+            Err(err) => {
+                eprintln!("Transfer history is not persistent: {err}");
+                History::default()
+            }
+        };
+        Self {
+            history: Arc::new(history),
+            ..Self::default()
+        }
+    }
+
+    pub async fn history(&self) -> io::Result<VecDeque<Entry>> {
+        self.history.list().await
+    }
+
+    pub async fn sent(&self, info: &FileInfo) {
+        self.history.record(info, Direction::Sent).await;
+    }
+
+    pub fn devices(&self) -> Vec<(String, String)> {
+        self.state
+            .borrow()
+            .devices
+            .iter()
+            .map(|device| (device.id.clone(), device.name.clone()))
+            .collect()
+    }
+
+    pub fn register_device(&self, id: String, name: String) {
+        self.state.send_if_modified(|state| {
+            if let Some(device) = state.devices.iter_mut().find(|device| device.id == id) {
+                if device.name == name {
+                    return false;
+                }
+                device.name = name;
+            } else {
+                state.devices.push(Device {
+                    id,
+                    name,
+                    revision: 0,
+                });
+            }
+            true
+        });
+    }
+
+    pub fn forget_devices(&self) {
+        self.state.send_modify(|state| {
+            state.devices.clear();
+            state.sent.retain(|file| file.target.is_none());
+            state.messages.retain(|msg| msg.target.is_none());
+        });
+    }
+
+    pub fn validate_target(&self, target: Option<&str>) -> io::Result<()> {
+        self.state.borrow().validate_target(target)
+    }
+
     pub fn set_phone(&self, phone: Option<(SocketAddrV4, String)>) {
         self.state.send_if_modified(|state| {
             if state.phone == phone {
@@ -101,70 +262,110 @@ impl Session {
         });
     }
 
-    pub fn received(&self, info: Arc<FileInfo>) {
-        self.state
-            .send_modify(|state| state.received.push_front(info));
+    pub async fn finish_receive(
+        &self,
+        temp: TempPath,
+        name: UploadName,
+        size: u64,
+    ) -> io::Result<Arc<FileInfo>> {
+        let name = storage::publish(temp, name, storage::Collision::KeepBoth).await?;
+        let info = Arc::new(FileInfo { name, size });
+        self.history.record(&info, Direction::Received).await;
+        self.state.send_modify(|state| {
+            state.received.push_front(info.clone());
+        });
+        Ok(info)
     }
 
-    pub fn share(&self, paths: Vec<PathBuf>) -> io::Result<()> {
+    pub fn share_to(&self, paths: Vec<PathBuf>, target: Option<String>) -> io::Result<()> {
+        self.validate_target(target.as_deref())?;
         if paths.is_empty() {
             return Ok(());
         }
         let files = paths
             .into_iter()
-            .map(storage::open)
+            .map(|path| {
+                let mut file = storage::open(path)?;
+                file.target = target.clone();
+                Ok(Arc::new(file))
+            })
             .collect::<io::Result<Vec<_>>>()?;
-        self.state.send_modify(|state| {
-            state.files_revision += 1;
-            for file in files {
-                state.sent.push_front(Arc::new(file));
-            }
+        self.publish(files, target.as_deref())
+    }
+
+    // Validation and mutation must see the same set of paired devices.
+    fn try_update(&self, update: impl FnOnce(&mut State) -> io::Result<()>) -> io::Result<()> {
+        let mut result = Ok(());
+        self.state.send_if_modified(|state| {
+            result = update(state);
+            result.is_ok()
         });
-        Ok(())
+        result
+    }
+
+    fn publish(
+        &self,
+        files: impl IntoIterator<Item = Arc<SharedFile>>,
+        target: Option<&str>,
+    ) -> io::Result<()> {
+        self.try_update(|state| {
+            state.validate_target(target)?;
+            state.touch(target);
+            for file in files {
+                state.sent.push_front(file);
+            }
+            Ok(())
+        })
     }
 
     pub async fn upload(
-        &self,
+        self: &Arc<Self>,
         reader: &mut (impl AsyncRead + Unpin),
         peer: Peer,
         name: UploadName,
         size: u64,
+        target: Option<String>,
     ) -> io::Result<Upload> {
         let (mut file, temp) = storage::create(peer).await?;
         stream::receive(reader, &mut file, size).await?;
-        let item = if let Some(temp) = temp {
-            let name = storage::publish(temp, name).await?;
-            Upload::Received(Arc::new(FileInfo { name, size }))
-        } else {
-            let info = FileInfo {
-                name: name.into_string(),
-                size,
-            };
-            Upload::Shared(Arc::new(SharedFile::new(info, file.into_std().await, None)))
-        };
-        match &item {
-            Upload::Shared(file) => self.state.send_modify(|state| {
-                state.files_revision += 1;
-                state.sent.push_front(file.clone());
-            }),
-            Upload::Received(info) => self.received(info.clone()),
+        if let Some(temp) = temp {
+            let session = self.clone();
+            return tokio::spawn(async move {
+                session
+                    .finish_receive(temp, name, size)
+                    .await
+                    .map(Upload::Received)
+            })
+            .await?;
         }
-        Ok(item)
+        let info = FileInfo {
+            name: name.into_string(),
+            size,
+        };
+        let mut file = SharedFile::new(info, file.into_std().await, None);
+        file.target = target;
+        let file = Arc::new(file);
+        self.publish([file.clone()], file.target.as_deref())?;
+        Ok(Upload::Shared(file))
     }
 
-    pub fn find(&self, id: &str) -> Option<Arc<SharedFile>> {
+    pub fn find(&self, id: &str, audience: Audience<'_>) -> Option<Arc<SharedFile>> {
         self.state
             .borrow()
             .sent
             .iter()
-            .find(|item| item.id == id)
+            .find(|item| item.id == id && audience.sees(item.target.as_deref()))
             .cloned()
     }
 
     pub fn revoke(&self, id: &str) {
-        self.state.send_modify(|state| {
-            state.sent.retain(|item| item.id != id);
-            state.files_revision += 1;
+        self.state.send_if_modified(|state| {
+            let Some(index) = state.sent.iter().position(|file| file.id == id) else {
+                return false;
+            };
+            let file = state.sent.remove(index).unwrap();
+            state.touch(file.target.as_deref());
+            true
         });
     }
 

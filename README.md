@@ -68,8 +68,12 @@ Files addressed to your phone appear separately from **Shared by this Mac**. Acc
 Tap the three dots next to **Paired Mac** to pair another Mac, switch Macs, set the LAN address or forget a Mac. Tap **Connection** to choose how to transfer files:
 
 - **LAN** keeps the current networks. This is the default.
-- **Wi-Fi Direct** starts on the same network. The phone creates a temporary group, preferring 5 GHz. Approve the switch on the Mac to join it as a Wi-Fi client. This can interrupt internet access. macOS may require Location Services to identify the current Wi-Fi. If the previous network does not reconnect automatically, select it in the Mac Wi-Fi menu.
-- **Automatic** also requires permission to switch networks for the comparison. It measures download speed on both links and offers Direct if it is at least 20% faster. Decline to use the original network.
+- **Wi-Fi Direct** starts transferring over LAN while the phone prepares a temporary group. If the phone is already on 5 GHz, it first tries to reuse that channel. If Android refuses, it tries the 5 GHz band and then automatic selection. Approve the switch on the Mac. If data is still pending, uploads move at an acknowledged chunk boundary and downloads continue from the prefix saved on Android. A file that finishes before the switch stays on LAN. Declining, losing Direct, or using a Mac or phone that cannot make the handoff keeps or resumes the transfer on LAN.
+- **Automatic** starts the same way, but measures download speed on both links. After approval on the Mac, it offers Direct on Android only if it is at least 20% faster. Decline to resume on LAN.
+
+Direct can interrupt internet access, including wireless ADB. Android 15 and newer can use the Mac’s IPv4 address from the group’s client list; otherwise discovery uses a UDP hint and may require macOS Local Network access. A VPN that blocks local connections can prevent Direct. Perebros does not change VPN settings.
+
+macOS may need Location Services to identify the previous Wi-Fi. Perebros lets the temporary group close and waits for the previous Wi-Fi to reconnect, without overriding a different network you selected. Reconnect from the Mac Wi-Fi menu if needed.
 
 ## More with this Mac
 

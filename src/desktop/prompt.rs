@@ -54,24 +54,29 @@ pub(super) fn cancel() {
 }
 
 pub(super) async fn ask(message: String) -> bool {
-    struct Pending;
+    struct Pending(oneshot::Receiver<bool>);
     impl Drop for Pending {
         fn drop(&mut self) {
+            self.0.close();
             DispatchQueue::main().exec_async(|| {
-                if PROMPT.with_borrow(|p| p.as_ref().is_some_and(|p| p.response.is_some())) {
+                if PROMPT.with_borrow(|p| {
+                    p.as_ref()
+                        .and_then(|p| p.response.as_ref())
+                        .is_some_and(oneshot::Sender::is_closed)
+                }) {
                     cancel();
                 }
             });
         }
     }
-    let _pending = Pending;
     let (response, answer) = oneshot::channel();
+    let mut pending = Pending(answer);
     DispatchQueue::main().exec_async(move || {
         if !response.is_closed() {
             present("Join Android Wi-Fi Direct?", &message, Some(response));
         }
     });
-    answer.await.unwrap_or(false)
+    (&mut pending.0).await.unwrap_or(false)
 }
 
 pub(super) fn warn(title: &'static str, message: String) {

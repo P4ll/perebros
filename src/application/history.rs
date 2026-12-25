@@ -22,6 +22,8 @@ pub struct Entry {
     size: u64,
     direction: Direction,
     time: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    download: Option<String>,
 }
 
 pub(super) enum History {
@@ -53,11 +55,17 @@ impl History {
         tokio::task::spawn_blocking(move || history.read()).await?
     }
 
-    pub(super) async fn record(self: &Arc<Self>, info: &FileInfo, direction: Direction) {
+    pub(super) async fn record(
+        self: &Arc<Self>,
+        info: &FileInfo,
+        direction: Direction,
+        download: Option<String>,
+    ) {
         let entry = Entry {
             name: info.name.clone(),
             size: info.size,
             direction,
+            download,
             time: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -79,6 +87,13 @@ impl History {
 
     fn append(&self, entry: Entry) -> io::Result<()> {
         let prepend = |entries: &mut VecDeque<Entry>| {
+            if entry.download.as_ref().is_some_and(|id| {
+                entries
+                    .iter()
+                    .any(|existing| existing.download.as_ref() == Some(id))
+            }) {
+                return;
+            }
             let index = entries
                 .iter()
                 .position(|existing| existing.time <= entry.time)
@@ -157,6 +172,7 @@ mod tests {
             size: 3,
             direction: Direction::Sent,
             time,
+            download: None,
         };
         let last = LIMIT as u64;
         let existing: Vec<_> = (1..=last).rev().map(entry).collect();

@@ -3,9 +3,6 @@ package app.perebros
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
-import java.io.File
-import java.io.FileOutputStream
-import kotlin.math.min
 
 internal fun runTransfer(
     context: Context, pin: String, mode: String, intent: Intent, control: TransferControl
@@ -107,17 +104,20 @@ private class TransferBatch(
     }
 
     private fun transferPending(skipped: Int, only: String? = null): String {
+        fun selected(job: Job) = job.pin == pin && (only == null || job.id == only)
+        var remaining = jobs.count(::selected)
         var completed = 0
         var downloaded = false
         val iterator = jobs.iterator()
         while (iterator.hasNext()) {
             val job = iterator.next()
-            if (job.pin != pin || only != null && job.id != only) continue
+            if (!selected(job)) continue
             control.checkpoint()
-            if (job.remoteId == null) {
-                upload(job)
-            } else {
-                download(job, job.remoteId)
+            if (job.remoteId == null) upload(job) else download(job, job.remoteId)
+            if (--remaining == 0) route.dataFinished()
+            if (job.remoteId != null) {
+                control.update("Saving ${job.name} to Downloads…")
+                store.publish(job, { store.save(jobs) }, control::checkpoint)
                 downloaded = true
             }
             history.record(pin, job.id, job.name, job.size, job.remoteId != null, job.remoteId.takeIf { job.addressed })
@@ -138,57 +138,23 @@ private class TransferBatch(
         }
         route.retry("Reconnecting to resume ${job.name}…") {
             val (endpoint, saved) = route.contact { route.mac.offset(it, route.token, job.id) }
-            if (saved.bytes > job.size || saved.complete && saved.bytes != job.size ||
-                job.size > 0L && saved.bytes == job.size && !saved.complete) {
-                throw ProtocolError("The Mac reported an invalid upload position.")
-            }
-            if (saved.complete) return@retry
-            sendChunks(job, endpoint, saved, file)
-        }
-    }
-
-    private fun sendChunks(job: Job, endpoint: Endpoint, saved: Offset, file: File) {
-        val message = "Sending ${job.name}"
-        control.progress(message, saved.bytes, job.size)
-        file.inputStream().use { input ->
-            input.channel.position(saved.bytes)
-            val rate = CopyRate(saved.bytes)
-            var offset = saved
-            while (!offset.complete) {
-                control.checkpoint()
-                val start = offset.bytes
-                val length = min(CHUNK.toLong(), job.size - start).toInt()
-                offset = route.mac.upload(endpoint, route.token, job.id, job.name, start, job.size, length) { output ->
-                    copyExactly(input, output, length.toLong()) {
-                        control.progress(message, start + it, job.size, rate)
-                    }
-                }
+            val message = "Sending ${job.name}"
+            sendUpload(route.mac, endpoint, route.token, job, saved, file, control::checkpoint,
+                route::prepare, route::handoffPoint) { done, rate ->
+                control.progress(message, done, job.size, rate)
             }
         }
     }
 
     private fun download(job: Job, id: String) {
         val part = store.file(job)
-        route.retry<Unit>("Reconnecting to resume ${job.name}…") {
-            if (part.length() == job.size && job.size != 0L) return@retry
-            route.contact { endpoint -> receiveBytes(job, id, endpoint, part) }
-        }
-        control.update("Saving ${job.name} to Downloads…")
-        store.publish(job, { store.save(jobs) }, control::checkpoint)
-    }
-
-    private fun receiveBytes(job: Job, id: String, endpoint: Endpoint, part: File) {
-        val start = part.length()
-        if (start > job.size) throw ProtocolError("The saved download is larger than the shared file.")
         val message = "Receiving ${job.name}"
-        control.progress(message, start, job.size)
-        var rate: CopyRate? = null
-        FileOutputStream(part, start != 0L).use { output ->
-            route.mac.download(endpoint, route.token, id, start, job.size, output) {
-                if (rate == null) rate = CopyRate(start)
-                control.progress(message, it, job.size, rate)
+        route.retry("Reconnecting to resume ${job.name}…") {
+            if (part.length() != job.size || job.size == 0L) route.contact { endpoint ->
+                receiveDownload(route.mac, endpoint, route.token, job, id, part, route::prepare, route::handoffPoint) { done, rate ->
+                    control.progress(message, done, job.size, rate)
+                }
             }
         }
-        control.progress(message, job.size, job.size)
     }
 }

@@ -63,16 +63,20 @@ pub async fn create(peer: Peer) -> io::Result<(tokio::fs::File, Option<TempPath>
         let (file, temp) = match peer {
             Peer::Desktop => (tempfile::tempfile()?, None),
             Peer::Phone => {
-                let (file, path) = tempfile::Builder::new()
-                    .prefix(".part-")
-                    .tempfile_in(inbox()?)?
-                    .into_parts();
+                let (file, path) = stage_in(&inbox()?)?;
                 (file, Some(path))
             }
         };
         Ok((tokio::fs::File::from_std(file), temp))
     })
     .await?
+}
+
+pub(crate) fn stage_in(path: &Path) -> io::Result<(std::fs::File, TempPath)> {
+    Ok(tempfile::Builder::new()
+        .prefix(".part-")
+        .tempfile_in(path)?
+        .into_parts())
 }
 
 pub enum Collision {

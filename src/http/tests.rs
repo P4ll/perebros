@@ -40,6 +40,8 @@ static CHOSEN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 impl TestServer {
     async fn start() -> Self {
         let temp = tempfile::tempdir().unwrap();
+        let inbox = temp.path().join("inbox");
+        std::fs::create_dir(&inbox).unwrap();
         let session = Arc::new(Session::default());
         let identity = Identity::open_at(temp.path().join("Perebros"), session.clone()).unwrap();
         let connector = identity.test_connector();
@@ -47,7 +49,7 @@ impl TestServer {
             session,
             identity: Some(Arc::new(identity)),
             revoked: watch::Sender::new(()),
-            uploads: Uploads::default(),
+            uploads: Uploads::isolated(inbox),
             direct: direct::Direct::default(),
             native: Some(crate::application::DesktopActions {
                 choose: |target| *CHOSEN.lock().unwrap() = target,

@@ -3,8 +3,10 @@ package app.perebros
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
+import java.io.EOFException
 import java.io.OutputStream
 import java.net.Proxy
+import java.net.Socket
 import java.net.URL
 import java.net.URLConnection
 import javax.net.ssl.HttpsURLConnection
@@ -17,15 +19,19 @@ private val discard = object : OutputStream() {
 private fun deviceHeaders(name: String?) = if (name.isNullOrBlank()) emptyMap()
     else mapOf("X-Device-Name" to encodedHeader(name))
 
-class PinnedMac(
-    pin: String,
-    private val connect: (URL) -> URLConnection = { it.openConnection(Proxy.NO_PROXY) }
-) {
+class PinnedMac internal constructor(pin: String, sockets: TransferSockets?, private val connect: (URL) -> URLConnection) {
+    constructor(pin: String, connect: (URL) -> URLConnection = { it.openConnection(Proxy.NO_PROXY) }) :
+        this(pin, null, connect)
+
+    internal constructor(pin: String, sockets: TransferSockets) :
+        this(pin, sockets, { it.openConnection(Proxy.NO_PROXY) })
+
     private val verifier = PinnedTls(pin)
     internal val tls = verifier.socketFactory
+    private val requestTls = sockets?.wrap(tls) ?: tls
 
     private fun HttpsURLConnection.configure(token: String?, headers: Map<String, String>, timeout: Int) {
-        sslSocketFactory = tls
+        sslSocketFactory = requestTls
         hostnameVerifier = verifier
         instanceFollowRedirects = false
         useCaches = false
@@ -72,6 +78,7 @@ class PinnedMac(
             wire(output.size() + bytes <= CHUNK)
             output.write(buffer, 0, bytes)
         }
+        if (contentLengthLong >= 0 && contentLengthLong != output.size().toLong()) throw EOFException()
         JSONObject(output.toString("UTF-8"))
     }
 
@@ -147,9 +154,15 @@ class PinnedMac(
     }
 
     fun download(address: Endpoint, token: String, id: String, start: Long, size: Long,
-                 output: OutputStream, progress: (Long) -> Unit) {
+                 output: OutputStream, jobId: String? = null, progress: (Long) -> Unit) {
         require(validId(id) && start >= 0 && (start < size || start == 0L && size == 0L))
-        val headers = if (start == 0L) emptyMap() else mapOf("Range" to "bytes=$start-")
+        val headers = buildMap {
+            if (start != 0L) put("Range", "bytes=$start-")
+            if (jobId != null) {
+                require(validId(jobId))
+                put("X-Download-Id", jobId)
+            }
+        }
         request(address, "/files/$id", token, headers = headers) {
             it.expect(if (start == 0L) 200 else 206)
             wire(it.getHeaderField("Content-Length")?.toLongOrNull() == size - start)
@@ -172,12 +185,7 @@ class PinnedMac(
         return size * 1e9 / (System.nanoTime() - start).coerceAtLeast(1)
     }
 
-    fun direct(address: Endpoint, token: String, ssid: String, password: String, owner: String) {
-        require(Regex("DIRECT-[A-Za-z0-9_-]{2,25}").matches(ssid) &&
-            Regex("[A-Za-z0-9]{8,63}").matches(password) && isPrivateIpv4(owner))
-        val headers = mapOf("X-Network" to ssid, "X-Passphrase" to password, "X-Owner" to owner)
-        request(address, "/direct", token, post = true, headers = headers, timeout = 120_000) { it.expect(202) }
-    }
-
-    fun restore(address: Endpoint, token: String) = request(address, "/restore", token, post = true) { it.expect(202) }
+    internal fun directSocket(
+        sockets: TransferSockets, address: Endpoint, leg: String = "LAN", bind: ((Socket) -> Unit)? = null
+    ): DirectSocket = DirectSocket(tls, sockets, address, leg, bind)
 }

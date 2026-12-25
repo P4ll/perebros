@@ -3,12 +3,17 @@ package app.perebros
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.wifi.SupplicantState
+import android.net.wifi.WifiManager
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pGroup
 import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import java.io.Closeable
 import java.io.IOException
 import java.net.DatagramPacket
@@ -27,147 +32,321 @@ const val AUTO = "Automatic"
 fun directPermission(): String = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.NEARBY_WIFI_DEVICES
     else Manifest.permission.ACCESS_FINE_LOCATION
 
-class DirectLink(context: Context) : Closeable {
+internal class DirectLink(context: Context) : Closeable {
+    private val connectivity = context.getSystemService(ConnectivityManager::class.java)
+    private val station = context.getSystemService(WifiManager::class.java)
     private val wifi = context.getSystemService(WifiP2pManager::class.java)
-        ?: throw ProtocolError("Wi-Fi Direct is not available on this phone.")
+        ?: throw DirectFailure("Initialize Android Wi-Fi Direct", "P2P service unavailable")
     private val channel = wifi.initialize(context, Looper.getMainLooper(), null)
-        ?: throw ProtocolError("Could not open Wi-Fi Direct.")
+        ?: throw DirectFailure("Initialize Android Wi-Fi Direct", "P2P channel unavailable")
     private var groupName: String? = null
 
-    private fun <T> await(future: CompletableFuture<T>, seconds: Long = 5): T = try {
-        future.get(seconds, TimeUnit.SECONDS)
-    } catch (_: TimeoutException) { throw ProtocolError("Wi-Fi Direct did not respond.") }
-
-    private fun action(register: (WifiP2pManager.ActionListener) -> Unit): Boolean {
-        val result = CompletableFuture<Boolean>()
-        register(object : WifiP2pManager.ActionListener {
-            override fun onSuccess() { result.complete(true) }
-            override fun onFailure(reason: Int) { result.complete(false) }
-        })
-        return await(result)
+    private fun <T> await(future: CompletableFuture<T>, deadline: Long): T {
+        val left = deadline - SystemClock.elapsedRealtime()
+        return future.get(left.coerceIn(0, 5_000), TimeUnit.MILLISECONDS)
     }
 
-    private fun group(): WifiP2pGroup? {
+    private fun action(deadline: Long, register: (WifiP2pManager.ActionListener) -> Unit): Int? {
+        val result = CompletableFuture<Int?>()
+        register(object : WifiP2pManager.ActionListener {
+            override fun onSuccess() { result.complete(null) }
+            override fun onFailure(reason: Int) { result.complete(reason) }
+        })
+        return await(result, deadline)
+    }
+
+    private fun group(deadline: Long): WifiP2pGroup? {
         val result = CompletableFuture<WifiP2pGroup?>()
         wifi.requestGroupInfo(channel) { result.complete(it) }
-        return await(result)
+        return await(result, deadline)
     }
 
-    private fun owner(): String? {
-        val result = CompletableFuture<String?>()
+    private fun owner(deadline: Long): Inet4Address? {
+        val result = CompletableFuture<Inet4Address?>()
         wifi.requestConnectionInfo(channel) { info ->
-            result.complete(info?.takeIf { it.groupFormed && it.isGroupOwner }?.groupOwnerAddress?.hostAddress)
+            result.complete(info?.takeIf { it.groupFormed && it.isGroupOwner }?.groupOwnerAddress as? Inet4Address)
         }
-        return await(result)
+        return await(result, deadline)
     }
 
-    private fun ownedGroup(name: String) = group()?.takeIf { it.isGroupOwner && it.networkName == name }
+    private fun ownedGroup(name: String, deadline: Long) =
+        group(deadline)?.takeIf { it.isGroupOwner && it.networkName == name }
 
-    private fun waitForGroup(name: String, checkpoint: () -> Unit): Boolean {
-        val deadline = SystemClock.elapsedRealtime() + 10_000
-        do {
-            checkpoint()
-            if (ownedGroup(name) != null && owner()?.let(::isPrivateIpv4) == true) return true
-            Thread.sleep(350)
-        } while (SystemClock.elapsedRealtime() < deadline)
-        return false
+    private fun waitForGroup(name: String, deadline: Long): Pair<WifiP2pGroup, Inet4Address>? {
+        while (SystemClock.elapsedRealtime() < deadline) {
+            val group = ownedGroup(name, deadline)
+            val owner = if (group != null) owner(deadline)?.takeIf { isPrivateIpv4(it.hostAddress) } else null
+            if (group != null && owner != null) return group to owner
+            Thread.sleep((deadline - SystemClock.elapsedRealtime()).coerceIn(0, 350))
+        }
+        return null
     }
 
-    private fun createGroup(publish: (String) -> Unit, checkpoint: () -> Unit): WifiP2pGroup {
-        if (group() != null) throw ProtocolError("A Wi-Fi Direct group already exists. Perebros will not disconnect it.")
+    @Suppress("DEPRECATION") // Read the actual Wi-Fi station, not the default Network (which may be a VPN).
+    private fun stationMhz(): Int? = try {
+        station?.connectionInfo?.takeIf { it.supplicantState == SupplicantState.COMPLETED }?.frequency
+    } catch (_: SecurityException) {
+        null // No location prompt just to choose a channel.
+    }
+
+    private fun groupConfig(name: String, password: String, choice: DirectChannel): WifiP2pConfig {
+        val builder = WifiP2pConfig.Builder().setNetworkName(name).setPassphrase(password).enablePersistentMode(false)
+        return when (choice) {
+            is DirectChannel.Current -> builder.setGroupOperatingFrequency(choice.mhz)
+            DirectChannel.Band.FiveGHz -> builder.setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_5GHZ)
+            DirectChannel.Band.Auto -> builder.setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_AUTO)
+        }.build()
+    }
+
+    private fun createGroup(publish: (String) -> Unit, checkpoint: () -> Unit): Pair<WifiP2pGroup, Inet4Address> {
+        val phase = "Create Android P2P group"
+        // The Mac starts its 60-second HTTP header deadline at the earlier TLS handshake.
+        val deadline = SystemClock.elapsedRealtime() + 38_000
+        if (group(deadline) != null) throw DirectFailure(phase, "Another group is already active")
         val name = "DIRECT-PR-Perebros-${newId().take(6)}"
         val password = newId()
-        for (band in listOf(WifiP2pConfig.GROUP_OWNER_BAND_5GHZ, WifiP2pConfig.GROUP_OWNER_BAND_AUTO)) {
+        var failure = "Group or private owner address timed out"
+        for (choice in directChannels(stationMhz())) {
             checkpoint()
-            publish(if (band == WifiP2pConfig.GROUP_OWNER_BAND_5GHZ) "Opening a 5 GHz Wi-Fi Direct group…"
-                else "5 GHz Wi-Fi Direct unavailable. Trying the available band…")
-            val config = WifiP2pConfig.Builder().setNetworkName(name).setPassphrase(password)
-                .setGroupOperatingBand(band).enablePersistentMode(false).build()
-            groupName = name
-            if (action { wifi.createGroup(channel, config, it) } && waitForGroup(name, checkpoint)) {
-                return ownedGroup(name) ?: throw ProtocolError("The Wi-Fi Direct group disappeared.")
+            val now = SystemClock.elapsedRealtime()
+            if (now >= deadline) throw DirectFailure(phase, "Setup deadline expired")
+            val attemptDeadline = choice.deadline(now, deadline)
+            val label = when (choice) {
+                is DirectChannel.Current -> "current Wi-Fi channel (${choice.mhz} MHz)"
+                DirectChannel.Band.FiveGHz -> "5 GHz band"
+                DirectChannel.Band.Auto -> "automatic band"
             }
-            removeOwnGroup()
+            publish("Opening Wi-Fi Direct on the $label…")
+            failure = "Group or private owner address timed out"
+            val ready = try {
+                val config = groupConfig(name, password, choice)
+                groupName = name
+                val reason = action(attemptDeadline) { wifi.createGroup(channel, config, it) }
+                if (reason == null) {
+                    waitForGroup(name, minOf(attemptDeadline, SystemClock.elapsedRealtime() + 12_000))
+                } else {
+                    failure = "Android P2P reason $reason"
+                    null
+                }
+            } catch (late: TimeoutException) {
+                // The group may form even when Android has not delivered the action callback.
+                waitForGroup(name, attemptDeadline) ?: throw late
+            } catch (unsupported: IllegalArgumentException) {
+                if (choice !is DirectChannel.Current) throw unsupported
+                failure = "Android rejected the current Wi-Fi frequency"
+                null
+            }
+            if (ready != null) {
+                if (SystemClock.elapsedRealtime() >= deadline) throw DirectFailure(phase, "Setup deadline expired")
+                val actual = ready.first.frequency
+                if (choice.accepts(actual)) {
+                    Log.i("PerebrosDirect", "P2P group on $actual MHz (requested $label)")
+                    return ready
+                }
+                failure = "Android formed the group on $actual MHz despite requesting the $label"
+            }
+            Log.i("PerebrosDirect", "P2P $label unavailable: $failure")
+            removeOwnGroup(deadline)
         }
-        throw ProtocolError("This phone could not create a Wi-Fi Direct group.")
+        throw DirectFailure(phase, failure)
     }
 
-    fun switch(
-        mac: PinnedMac, peer: Peer, lan: Endpoint, publish: (String) -> Unit, checkpoint: () -> Unit
-    ): DirectSession {
-        val current = createGroup(publish, checkpoint)
-        val owner = owner()?.takeIf(::isPrivateIpv4) ?: throw ProtocolError("No private Wi-Fi Direct address.")
+    fun handoff(
+        upgrade: DirectUpgrade,
+        mac: PinnedMac,
+        consent: DirectSocket,
+        leaseSockets: TransferSockets,
+        peer: Peer,
+        lan: Endpoint
+    ) {
+        val phase = "Create Android P2P group"
+        val (current, owner) = directPhase(phase) { createGroup(upgrade::publish, upgrade::checkpoint) }
+        upgrade.checkpoint()
         val ssid = current.networkName
-        val passphrase = current.passphrase ?: throw ProtocolError("Android did not provide Wi-Fi Direct credentials.")
-        var candidate: Endpoint? = null
-        var mayHaveSwitched = false
+        val passphrase = current.passphrase ?: throw DirectFailure(phase, "No group passphrase")
+        val host = owner.hostAddress
+        val prefix = host.substringBeforeLast('.') + "."
+        if (lan.host.startsWith(prefix)) throw DirectFailure(phase, "LAN and Direct subnets overlap")
+        upgrade.subnet = prefix
+        val network = findNetwork(current.`interface`, owner)
+        val announcements = openAnnouncements(owner, network)
+        val listener = announcements.getOrNull()
         try {
-            DatagramSocket(null).use { listener ->
-                listener.bind(InetSocketAddress(45_437))
-                listener.soTimeout = 500
-                checkpoint()
-                publish("Approve the temporary Wi-Fi switch on your Mac.")
-                mayHaveSwitched = true
-                try {
-                    mac.direct(lan, peer.token, ssid, passphrase, owner)
-                } catch (error: HttpError) {
-                    mayHaveSwitched = false
-                    throw error
-                } catch (_: IOException) {
-                    // The old route can close just after the Mac accepts.
-                }
-                publish("Waiting for the Mac to join Wi-Fi Direct…")
-                val buffer = ByteArray(64)
-                val packet = DatagramPacket(buffer, buffer.size)
-                val deadline = SystemClock.elapsedRealtime() + 32_000
-                val prefix = owner.substringBeforeLast('.') + "."
-                while (SystemClock.elapsedRealtime() < deadline) {
-                    checkpoint()
-                    val endpoint = listener.receiveCandidate(packet, owner, prefix, lan.port) ?: continue
-                    candidate = endpoint
+            upgrade.publish("Approve the temporary Wi-Fi switch on your Mac.")
+            consent.prepare(peer.token, ssid, passphrase, host)
+            upgrade.awaitCommit()
+            val lostAck = try {
+                consent.commit()
+                null
+            } catch (error: DirectFailure) {
+                val cause = error.cause
+                if (cause !is IOException || cause is HttpError || cause is ProtocolError) throw error
+                // The Mac may have received the commit just before its LAN socket broke.
+                error
+            }
+            val discovery = Discovery(ssid, owner, lan.port, network ?: findNetwork(current.`interface`, owner), announcements)
+            awaitLease(upgrade, mac, leaseSockets, peer.token, discovery, lostAck)
+                .use { (path, lease) ->
+                    consent.close()
+                    listener?.close()
                     try {
-                        mac.files(endpoint, peer.token, Build.MODEL)
-                        return DirectSession(endpoint)
-                    } catch (_: IOException) { /* An unauthenticated hint can never select the Mac. */ }
+                        upgrade.keepLease(path, lease)
+                    } finally {
+                        removeOwnGroup()
+                    }
                 }
-                throw ProtocolError("The Mac did not appear on Wi-Fi Direct.")
-            }
+        } finally {
+            listener?.close()
+        }
+    }
+
+    @Suppress("DEPRECATION") // One snapshot of a group that already exists; some Android builds expose no Network for GO.
+    private fun findNetwork(interfaceName: String?, owner: Inet4Address): Network? {
+        if (interfaceName.isNullOrBlank()) return null
+        val manager = connectivity ?: return null
+        return manager.allNetworks.firstOrNull { network ->
+            val link = manager.getLinkProperties(network)
+            link != null && link.interfaceName == interfaceName && link.linkAddresses.any { it.address == owner }
+        }
+    }
+
+    private fun openAnnouncements(owner: Inet4Address, network: Network?): Result<DatagramSocket> = runCatching {
+        val listener = DatagramSocket(null)
+        try {
+            network?.bindSocket(listener)
+            listener.bind(InetSocketAddress(owner, 45_437))
+            listener.soTimeout = 250
+            listener
         } catch (error: Exception) {
-            if (mayHaveSwitched) {
-                publish("Wi-Fi Direct failed. Returning to the Mac’s original network…")
-                restore(mac, peer, candidate, lan)
-            }
+            listener.close()
             throw error
         }
     }
 
-    private fun DatagramSocket.receiveCandidate(
-        packet: DatagramPacket, owner: String, prefix: String, port: Int
-    ): Endpoint? {
-        packet.length = packet.data.size
+    private class Discovery(
+        val ssid: String, val owner: Inet4Address, port: Int, val network: Network?, announcements: Result<DatagramSocket>
+    ) {
+        val hints = DirectHints(owner, port)
+        val listener = announcements.getOrNull()
+        val packet = DatagramPacket(ByteArray(64), 64)
+        var udpIssue = (announcements.exceptionOrNull() as? Exception)?.directCode()
+        var sawClients = false
+        var groupIssue: String? = null
+
+        fun receive(): Endpoint? {
+            val socket = listener?.takeUnless { it.isClosed }
+            if (socket == null) {
+                Thread.sleep(250)
+                return null
+            }
+            packet.length = packet.data.size
+            return try {
+                socket.receive(packet)
+                hints.announcement(packet)
+            } catch (_: SocketTimeoutException) {
+                null
+            } catch (error: IOException) {
+                udpIssue = error.directCode()
+                socket.close()
+                null
+            }
+        }
+    }
+
+    private fun awaitLease(
+        upgrade: DirectUpgrade, mac: PinnedMac, sockets: TransferSockets,
+        token: String, discovery: Discovery, lostAck: DirectFailure?
+    ): DirectLease {
+        upgrade.publish("Waiting for the Mac to join Wi-Fi Direct…")
+        val deadline = SystemClock.elapsedRealtime() + 34_000
+        var nextPoll = 0L
+        var lastFailure: DirectFailure? = null
+        val retriedAt = mutableMapOf<Endpoint, Long>()
+        fun tryClient(endpoint: Endpoint, source: String): DirectLease? {
+            upgrade.checkpoint()
+            val now = SystemClock.elapsedRealtime()
+            if (now >= deadline || retriedAt[endpoint]?.let { now - it < 1_000 } == true) return null
+            retriedAt[endpoint] = now
+            return try {
+                val socket = acquire(mac, sockets, endpoint, token, discovery)
+                Log.i("PerebrosDirect", "Authenticated Direct lease via $source")
+                DirectLease(DirectPath(endpoint, discovery.network), socket)
+            } catch (error: DirectFailure) {
+                lastFailure = error
+                null
+            }
+        }
+        while (SystemClock.elapsedRealtime() < deadline) {
+            upgrade.checkpoint()
+            if (Build.VERSION.SDK_INT >= 35 && SystemClock.elapsedRealtime() >= nextPoll) {
+                // DHCP can populate the client IP after AP_STA_CONNECTED. Read only this owned group.
+                val clients = try {
+                    ownedGroup(discovery.ssid, deadline)?.clientList
+                } catch (error: Exception) {
+                    if (error is InterruptedException) throw error
+                    discovery.groupIssue = error.directCode()
+                    null
+                }
+                if (!clients.isNullOrEmpty()) {
+                    discovery.sawClients = true
+                    for (client in clients) {
+                        val endpoint = discovery.hints.client(client.ipAddress) ?: continue
+                        tryClient(endpoint, "Android P2P client IPv4")?.let { return it }
+                    }
+                }
+                nextPoll = SystemClock.elapsedRealtime() + 750
+            }
+            discovery.receive()?.let { tryClient(it, "UDP announcement")?.let { lease -> return lease } }
+        }
+        lastFailure?.let { throw it }
+        val clients = when {
+            Build.VERSION.SDK_INT < 35 -> "Android client IP API unavailable"
+            discovery.groupIssue != null -> "Android client list unavailable (${discovery.groupIssue})"
+            discovery.sawClients -> "P2P clients reported without an on-link IPv4 address"
+            else -> "No P2P clients reported by Android"
+        }
+        val udp = discovery.udpIssue?.let { "UDP unavailable ($it)" } ?: "no valid UDP announcement"
+        throw DirectFailure("Discover Mac on Direct", "$clients; $udp" + (lostAck?.let { " (${it.message})" } ?: ""))
+    }
+
+    private data class DirectLease(val path: DirectPath, val socket: DirectSocket) : AutoCloseable {
+        override fun close() = socket.close()
+    }
+
+    private fun acquire(
+        mac: PinnedMac, sockets: TransferSockets, endpoint: Endpoint, token: String, discovery: Discovery
+    ): DirectSocket {
+        // Neither DHCP nor UDP authenticates the Mac.
+        val socket = mac.directSocket(sockets, endpoint, "Direct") {
+            discovery.network?.bindSocket(it)
+            it.bind(InetSocketAddress(discovery.owner, 0))
+        }
         try {
-            receive(packet)
-        } catch (_: SocketTimeoutException) {
-            return null
+            socket.lease(token, discovery.ssid)
+            socket.ping()
+            return socket
+        } catch (error: Exception) {
+            runCatching { socket.close() }
+            throw error
         }
-        val sender = (packet.address as? Inet4Address)?.hostAddress ?: return null
-        if (!sender.startsWith(prefix) || sender == owner || !isPrivateIpv4(sender)) return null
-        if (String(packet.data, 0, packet.length, Charsets.US_ASCII) != "Perebros/1 $port") return null
-        return Endpoint(sender, port)
     }
 
-    fun restore(mac: PinnedMac, peer: Peer, direct: Endpoint?, lan: Endpoint): Boolean {
-        // Do not follow another unauthenticated datagram or restore a different Mac.
-        for (address in (listOfNotNull(direct, lan) + Lan.candidates(peer)).distinct()) {
-            try { mac.restore(address, peer.token); return true } catch (_: IOException) { }
-        }
-        return false
-    }
-
-    private fun removeOwnGroup() {
+    private fun removeOwnGroup(setupDeadline: Long = Long.MAX_VALUE) {
         val name = groupName ?: return
-        if (ownedGroup(name) != null && !action { wifi.removeGroup(channel, it) }) {
-            throw ProtocolError("Android could not close the Perebros Wi-Fi Direct group.")
+        directPhase("Remove Android P2P group") {
+            val now = SystemClock.elapsedRealtime()
+            val deadline = minOf(setupDeadline, now + 10_000)
+            if (now >= deadline) throw DirectFailure("Remove Android P2P group", "Setup deadline expired")
+            if (ownedGroup(name, deadline) != null) {
+                action(deadline) { wifi.removeGroup(channel, it) }?.let {
+                    throw DirectFailure("Remove Android P2P group", "Android P2P reason $it")
+                }
+                while (SystemClock.elapsedRealtime() < deadline) {
+                    if (ownedGroup(name, deadline) == null) return@directPhase
+                    Thread.sleep((deadline - SystemClock.elapsedRealtime()).coerceIn(0, 200))
+                }
+                throw DirectFailure("Remove Android P2P group", "Group still present at cleanup timeout")
+            }
         }
         groupName = null
     }
@@ -180,7 +359,5 @@ class DirectLink(context: Context) : Closeable {
         }
     }
 }
-
-class DirectSession(val address: Endpoint)
 
 fun directAvailable(context: Context): Boolean = context.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_DIRECT)

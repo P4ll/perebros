@@ -208,8 +208,8 @@ impl Session {
         self.history.list().await
     }
 
-    pub async fn sent(&self, info: &FileInfo) {
-        self.history.record(info, Direction::Sent).await;
+    pub async fn sent(&self, info: &FileInfo, job: Option<String>) {
+        self.history.record(info, Direction::Sent, job).await;
     }
 
     pub fn devices(&self) -> Vec<(String, String)> {
@@ -270,7 +270,7 @@ impl Session {
     ) -> io::Result<Arc<FileInfo>> {
         let name = storage::publish(temp, name, storage::Collision::KeepBoth).await?;
         let info = Arc::new(FileInfo { name, size });
-        self.history.record(&info, Direction::Received).await;
+        self.history.record(&info, Direction::Received, None).await;
         self.state.send_modify(|state| {
             state.received.push_front(info.clone());
         });

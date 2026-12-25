@@ -9,8 +9,11 @@ import java.nio.file.Files
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
 
 internal class RecordedRequest(exchange: HttpExchange) {
     val method = exchange.requestMethod
@@ -21,7 +24,7 @@ internal class RecordedRequest(exchange: HttpExchange) {
     operator fun get(header: String): String? = headers.getFirst(header)
 }
 
-internal fun withServer(handler: (HttpExchange) -> Unit, run: (Endpoint, String, List<RecordedRequest>) -> Unit) {
+internal fun <T> withServer(handler: (HttpExchange) -> Unit, run: (Endpoint, String, List<RecordedRequest>) -> T): T {
     val (tls, pin) = certificate
     val server = HttpsServer.create(InetSocketAddress("127.0.0.1", 0), 0)
     val requests = CopyOnWriteArrayList<RecordedRequest>()
@@ -34,7 +37,7 @@ internal fun withServer(handler: (HttpExchange) -> Unit, run: (Endpoint, String,
     }
     server.start()
     try {
-        run(Endpoint("127.0.0.1", server.address.port), pin, requests)
+        return run(Endpoint("127.0.0.1", server.address.port), pin, requests)
     } finally {
         server.stop(0)
     }
@@ -47,6 +50,23 @@ internal fun HttpExchange.answer(status: Int, message: String = "") {
 }
 
 internal fun wrongPin(pin: String) = (if (pin[0] == '0') "1" else "0") + pin.drop(1)
+
+internal fun withRawMac(serve: (SSLSocket) -> Unit, run: (Endpoint, String) -> Unit) {
+    val (tls, pin) = certificate
+    tls.serverSocketFactory.createServerSocket().use { server ->
+        server.bind(InetSocketAddress("127.0.0.1", 0))
+        server.soTimeout = 3_000
+        val task = FutureTask {
+            (server.accept() as SSLSocket).use { socket ->
+                socket.soTimeout = 3_000
+                serve(socket)
+            }
+        }
+        Thread(task, "Pinned Mac test server").apply { isDaemon = true; start() }
+        run(Endpoint("127.0.0.1", server.localPort), pin)
+        task.get(4, TimeUnit.SECONDS)
+    }
+}
 
 // Reuse the key, not the server or request history, across tests.
 private val certificate by lazy {

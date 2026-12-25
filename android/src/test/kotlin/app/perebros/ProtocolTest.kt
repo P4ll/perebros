@@ -166,39 +166,25 @@ class ProtocolTest {
         }
     }
 
-    @Test fun endpointsMeasureAndControlDirectOnlyWithValidatedHeaders() {
+    @Test fun speedProbeChecksExpectedResponseLength() {
         withServer({ req ->
             when (req.requestURI.path) {
-                "/state" -> req.answer(200, """{"files":[{"id":"$id","name":"latest.txt","size":4}]}""")
+                "/state" -> req.answer(200, """{"directHandoff":true,"files":[{"id":"$id","name":"latest.txt","size":4}]}""")
                 "/speed/4000000" -> {
                     req.sendResponseHeaders(200, 4_000_000)
                     val block = ByteArray(8000)
                     repeat(500) { req.responseBody.write(block) }
                 }
-                "/direct" -> {
-                    val valid = req.requestHeaders.getFirst("X-Network") == "DIRECT-PR-Perebros" &&
-                        req.requestHeaders.getFirst("X-Passphrase") == "password123" &&
-                        req.requestHeaders.getFirst("X-Owner") == "192.168.49.1"
-                    req.answer(if (valid) 202 else 400)
-                }
-                "/restore" -> req.answer(202)
                 else -> req.answer(404)
             }
         }) { endpoint, pin, requests ->
             val mac = PinnedMac(pin)
-            assertEquals(listOf(RemoteFile(id, "latest.txt", 4)), mac.files(endpoint, "bearer"))
+            val state = mac.state(endpoint, "bearer")
+            assertEquals(listOf(RemoteFile(id, "latest.txt", 4)), state.files)
+            assertTrue(state.directHandoff)
+            assertFalse(org.json.JSONObject("""{"files":[]}""").macState(deviceId("bearer")).directHandoff)
             assertTrue(mac.speed(endpoint, "bearer") > 0.0)
-            fun direct(ssid: String = "DIRECT-PR-Perebros", password: String = "password123", owner: String = "192.168.49.1") =
-                mac.direct(endpoint, "bearer", ssid, password, owner)
-            assertThrows(IllegalArgumentException::class.java) { direct(ssid = "invalid") }
-            assertThrows(IllegalArgumentException::class.java) { direct(password = "xx") }
-            for (owner in listOf("192.168.49.0", "172.32.0.1", "8.8.8.8")) {
-                assertThrows(IllegalArgumentException::class.java) { direct(owner = owner) }
-            }
-            direct()
-            mac.restore(endpoint, "bearer")
-            assertEquals(listOf("/state", "/speed/4000000", "/direct", "/restore"), requests.map { it.path })
-            assertEquals(listOf(null, null, "1", "1"), requests.map { it["X-Transfer"] })
+            assertEquals(listOf("/state", "/speed/4000000"), requests.map { it.path })
         }
     }
 }

@@ -13,13 +13,19 @@ impl TestServer {
         exchange(socket, op, self.phone, &self.prefix, headers, body).await
     }
 
-    pub(super) async fn phone(&self, op: &str, token: &str, headers: &str, body: &[u8]) -> Reply {
-        let tcp = TcpStream::connect(self.phone).await.unwrap();
-        let tls = self
-            .connector
+    pub(super) async fn phone_socket(
+        &self,
+        address: SocketAddrV4,
+    ) -> tokio_rustls::client::TlsStream<TcpStream> {
+        let tcp = TcpStream::connect(address).await.unwrap();
+        self.connector
             .connect("perebros.local".try_into().unwrap(), tcp)
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    pub(super) async fn phone(&self, op: &str, token: &str, headers: &str, body: &[u8]) -> Reply {
+        let tls = self.phone_socket(self.phone).await;
         let auth;
         let headers = if token.is_empty() {
             headers

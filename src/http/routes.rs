@@ -126,7 +126,10 @@ impl Endpoint {
         };
         let token = paired.map(|(token, _)| token);
         match (req.method, req.path) {
-            ("GET", "state") => return Ok(Json(response::snapshot(session, audience))),
+            ("GET", "state") => {
+                let handoff = cfg!(target_os = "macos") && self.services.native.is_some();
+                return Ok(Json(response::snapshot(session, audience, handoff)));
+            }
             ("GET", "events") => {
                 response::events(client, session, audience).await?;
                 return Ok(Close);
@@ -166,7 +169,7 @@ impl Endpoint {
     ) -> io::Result<Response> {
         let services = &self.services;
         match (req.method, req.path, token) {
-            ("POST", "direct" | "restore", Some(owner)) => {
+            ("POST", "direct" | "direct/prepare" | "direct/lease" | "restore", Some(owner)) => {
                 services.direct.handle(client, services, req, owner).await?;
                 Ok(Close)
             }

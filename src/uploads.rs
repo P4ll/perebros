@@ -43,16 +43,28 @@ struct Slot {
 }
 
 #[derive(Default)]
-pub struct Uploads(Mutex<HashMap<String, Slot>>);
+pub struct Uploads {
+    slots: Mutex<HashMap<String, Slot>>,
+    #[cfg(test)]
+    directory: Option<std::path::PathBuf>,
+}
 
 impl Uploads {
+    #[cfg(test)]
+    pub(crate) fn isolated(directory: std::path::PathBuf) -> Self {
+        Self {
+            directory: Some(directory),
+            ..Self::default()
+        }
+    }
+
     pub fn clear(&self) {
-        self.0.lock().unwrap().clear();
+        self.slots.lock().unwrap().clear();
     }
 
     pub async fn status(&self, owner: &str, id: &str) -> Status {
         let entry = self
-            .0
+            .slots
             .lock()
             .unwrap()
             .get(id)
@@ -65,7 +77,7 @@ impl Uploads {
     }
 
     fn slot(&self, owner: &str, id: &str, offset: u64) -> Option<Arc<AsyncMutex<Entry>>> {
-        let mut slots = self.0.lock().unwrap();
+        let mut slots = self.slots.lock().unwrap();
         let now = Instant::now();
         if let Some(slot) = slots.get_mut(id) {
             if slot.owner != owner {
@@ -122,12 +134,12 @@ impl Uploads {
                 return Ok(None);
             }
         } else {
-            let (file, temp) = storage::create(Peer::Phone).await?;
+            let (file, temp) = self.stage().await?;
             entry.part = Some(Part {
                 name: chunk.name,
                 size: chunk.total,
                 file,
-                temp: temp.unwrap(),
+                temp,
             });
         }
         // Only a fully flushed chunk advances the offset. Retry overwrites an interrupted tail.
@@ -152,5 +164,15 @@ impl Uploads {
             Ok(Some(entry.status))
         })
         .await?
+    }
+
+    async fn stage(&self) -> io::Result<(tokio::fs::File, TempPath)> {
+        #[cfg(test)]
+        if let Some(directory) = &self.directory {
+            let (file, path) = storage::stage_in(directory)?;
+            return Ok((tokio::fs::File::from_std(file), path));
+        }
+        let (file, temp) = storage::create(Peer::Phone).await?;
+        Ok((file, temp.unwrap()))
     }
 }

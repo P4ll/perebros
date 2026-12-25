@@ -76,7 +76,7 @@ impl<'a> Request<'a> {
             return Err("403 Forbidden");
         }
         let accepts_body = req.method == "POST"
-            && (matches!(req.path, "upload" | "speed" | "text")
+            && (matches!(req.path, "upload" | "speed" | "text" | "direct/prepare")
                 || req.path.starts_with("sync/")
                 || req.path.starts_with("photos/"));
         if req.header("Transfer-Encoding").is_some()

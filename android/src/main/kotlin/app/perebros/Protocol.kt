@@ -68,7 +68,7 @@ fun candidateEndpoints(peer: Peer, hints: Collection<Pair<String, Endpoint>>): L
 
 data class RemoteFile(val id: String, val name: String, val size: Long, val target: String? = null)
 data class RemoteMessage(val id: String, val text: String, val from: String, val target: String?)
-data class MacState(val files: List<RemoteFile>, val messages: List<RemoteMessage>)
+data class MacState(val files: List<RemoteFile>, val messages: List<RemoteMessage>, val directHandoff: Boolean = false)
 data class Offset(val bytes: Long, val complete: Boolean)
 class ProtocolError(val detail: String) : IOException(detail)
 class HttpError(val status: Int) : IOException("HTTP $status")
@@ -110,7 +110,7 @@ internal fun JSONObject.macState(device: String): MacState {
     val messages = optJSONArray("messages")?.visibleTo(device) { id, target ->
         RemoteMessage(id, getString("text"), getString("from"), target)
     }
-    return MacState(files, messages.orEmpty())
+    return MacState(files, messages.orEmpty(), optBoolean("directHandoff"))
 }
 
 internal fun encodedHeader(value: String) = URLEncoder.encode(value, "UTF-8").replace("+", "%20")

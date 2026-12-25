@@ -1,7 +1,7 @@
 use super::Client;
 use super::request::Request;
 use crate::application::{Download, Session};
-use crate::domain::{Audience, DownloadPeer, SharedFile};
+use crate::domain::{Audience, DownloadPeer, SharedFile, lower_hex};
 use crate::infrastructure::stream::{self, Transport, timed};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use std::borrow::Cow;
@@ -103,6 +103,14 @@ pub(super) async fn download(
     } else {
         ("application/octet-stream", "attachment")
     };
+    let job = match (audience, preview, req.header("X-Download-Id")) {
+        (Audience::Device(device), false, Some(job)) if lower_hex(job, 32) => Some((device, job)),
+        (Audience::Device(_), false, Some(_)) => {
+            reject(client, "400 Bad Request").await?;
+            return Ok(false);
+        }
+        _ => None,
+    };
     let socket = client.get_mut();
     let Some(bytes) = send_download_headers(socket, &item, req, content_type, disposition).await?
     else {
@@ -111,7 +119,7 @@ pub(super) async fn download(
     if preview {
         stream::download(socket, item, bytes.range, |_, _, _| {}).await?;
     } else {
-        send_attachment(socket, session, item, audience, bytes).await?;
+        send_attachment(socket, session, item, audience, bytes, job).await?;
     }
     Ok(true)
 }
@@ -172,6 +180,7 @@ async fn send_attachment(
     item: Arc<SharedFile>,
     audience: Audience<'_>,
     bytes: DownloadBytes,
+    job: Option<(&str, &str)>,
 ) -> io::Result<()> {
     let DownloadBytes {
         range,
@@ -187,14 +196,15 @@ async fn send_attachment(
     };
     let resume = open_ended
         && range.start != 0
-        && peer
-            .as_ref()
-            .is_some_and(|peer| item.can_resume(peer, range.start));
+        && (job.is_some()
+            || peer
+                .as_ref()
+                .is_some_and(|peer| item.can_resume(peer, range.start)));
     // A media/range probe is not a completed download unless it resumes an interrupted one.
     let attachment = !partial || resume;
     let mut completion = Completion {
         file: &item,
-        peer: peer.filter(|_| attachment),
+        peer: peer.filter(|_| attachment && job.is_none()),
         offset: range.start,
         finished: false,
     };
@@ -210,7 +220,8 @@ async fn send_attachment(
         completion.finished = true;
         drop(completion);
         drop(progress);
-        session.sent(&item.info).await;
+        let receipt = job.map(|(device, job)| format!("{}:{device}:{job}", item.id));
+        session.sent(&item.info, receipt).await;
     }
     Ok(())
 }
@@ -245,8 +256,20 @@ pub(super) async fn speed(client: &mut Client<impl Transport>, mut size: usize) 
     Ok(())
 }
 
-pub(super) fn snapshot(session: &Session, audience: Audience<'_>) -> Vec<u8> {
-    serde_json::to_vec(&session.state().snapshot(audience)).unwrap()
+pub(super) fn snapshot(session: &Session, audience: Audience<'_>, handoff: bool) -> Vec<u8> {
+    #[derive(serde::Serialize)]
+    struct State<T> {
+        #[serde(flatten)]
+        state: T,
+        #[serde(rename = "directHandoff", skip_serializing_if = "Option::is_none")]
+        handoff: Option<bool>,
+    }
+    let state = session.state();
+    serde_json::to_vec(&State {
+        state: state.snapshot(audience),
+        handoff: (handoff && matches!(audience, Audience::Device(_))).then_some(true),
+    })
+    .unwrap()
 }
 
 pub(super) async fn events(

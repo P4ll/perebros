@@ -7,12 +7,14 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 
 internal class TransferControl(private val dispatch: (Status) -> Unit) {
+    val sockets = TransferSockets()
     @Volatile private var paused = false
     @Volatile private var decision: CompletableFuture<Boolean>? = null
     private var lastProgress = 0L
 
     fun pause() {
         paused = true
+        sockets.close()
         choose(false)
     }
 
